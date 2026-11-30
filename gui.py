@@ -12,7 +12,7 @@
 零第三方 GUI 依赖（仅标准库 tkinter + 本目录 recommend/gguf_fast）。
 运行：python3 gui.py
 """
-import os, re, sys, glob, time, queue, threading, subprocess, signal, json, ctypes, urllib.request, psutil
+import os, re, sys, glob, time, queue, threading, subprocess, signal, json, ctypes, shutil, urllib.request, psutil
 import tkinter as tk
 from tkinter import ttk, messagebox, filedialog, simpledialog
 
@@ -26,6 +26,24 @@ sys.path.insert(0, BASE)
 _INTERNAL = os.path.join(BASE, "_internal")
 if os.path.isdir(_INTERNAL):
     sys.path.insert(0, _INTERNAL)
+# 11-30 主人令：Windows 冻结构建的用户数据（config/state/presets）落到 %LOCALAPPDATA%\LlamaShell——
+# 重建/清空 exe 目录（PyInstaller onedir）不再连带丢用户命名预设；旧 exe 目录文件首启一次性迁移。
+# dev（python gui.py）与 macOS 保持原「随 exe 目录」布局不动。
+if getattr(sys, "frozen", False) and sys.platform == "win32":
+    USER_DATA_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "LlamaShell")
+    os.makedirs(USER_DATA_DIR, exist_ok=True)
+    for _legacy_name in ("llama-shell-config.json", "gui_state.json", "gui_presets.json"):
+        _legacy = os.path.join(BASE, _legacy_name)
+        _stable = os.path.join(USER_DATA_DIR, _legacy_name)
+        if os.path.exists(_legacy) and not os.path.exists(_stable):
+            try:
+                shutil.move(_legacy, _stable)
+            except Exception:
+                pass
+else:
+    USER_DATA_DIR = None
+def _user_data(name):
+    return os.path.join(USER_DATA_DIR, name) if USER_DATA_DIR else os.path.join(BASE, name)
 import gguf_fast, recommend  # noqa: E402
 
 IS_WIN = sys.platform == "win32"
@@ -79,7 +97,7 @@ SKIP = ("mmproj", "clip", "whisper", "lora")   # 11-28 主人令：mtp 变体（
 
 # 配置文件（模型库路径、引擎路径等）
 import json as _json
-CONFIG_FILE = os.path.join(BASE, "llama-shell-config.json")
+CONFIG_FILE = _user_data("llama-shell-config.json")
 
 def _load_config() -> dict:
     try:
@@ -113,8 +131,8 @@ TOSH_ABS = _cfg.get("tosh_bin", TOSH_BIN_DEFAULT)
 IK_ABS = _cfg.get("ik_bin", IK_BIN_DEFAULT)   # 第三引擎 ik_llama.cpp（Windows=本地构建 D:\ik-win）
 VRAM_OVERRIDE = _cfg.get("vram_override_gb")   # 用户显式声明的独显显存（GiB），覆盖探测值（最高优先级）
 GPU_CACHE = _cfg.get("gpu_cache")             # GPU 探测缓存（30 天快路径，跳过 10-20s 的 dxdiag/WMI）
-STATE_FILE = os.path.join(BASE, "gui_state.json")   # 按模型持久化参数面板/覆盖/引擎
-PRESET_FILE = os.path.join(BASE, "gui_presets.json")  # 命名预设（可跨模型复用）
+STATE_FILE = _user_data("gui_state.json")   # 按模型持久化参数面板/覆盖/引擎（Windows 冻结构建在 %LOCALAPPDATA%\LlamaShell，重建不丢）
+PRESET_FILE = _user_data("gui_presets.json")  # 命名预设（可跨模型复用）
 
 # 允许推荐计划写入"下拉表之外的具体数字"的项 → 用 Combobox（可下拉 + 手动输入）
 FREE_EDIT_KEYS = {"ngl", "threads", "spec_draft_model", "spec_draft_n_max", "spec_type",
