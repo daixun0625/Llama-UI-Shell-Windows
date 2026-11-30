@@ -10,7 +10,7 @@
 | 引擎 | 二进制 | 说明 |
 |---|---|---|
 | vanilla | `D:/llama-vulkan-x64-b12651/llama-server.exe`（**b12651 Vulkan**，11-23 升级；b12650 留作回退；`D:/llama-vulkan-x64`（b12374）不动） | GPU 主力；`-ngl`/`--agent`/`--cache-reuse`/LoRA 全支持。**升级规矩（主人 11-23 定规）：「检查并升级」落盘 = 版本化目录 `D:\llama-vulkan-x64-bXXXX`（取消 BASE/bin/.dl）+ 保留最近 2 个版本目录滚动删 + 两份 config `vanilla_bin` 指向新目录再出货** |
-| ik | `D:/ik-win/bin/llama-server.exe`（ikawrakow CPU AVX2 自编译） | 纯 CPU；`build_command` 自动剔 `-ngl`/`--agent`/`--cache-reuse`，MTP 映射为 ik 原生语法 `mtp:n_max=1,p_min=0.0`；bench E4B ≈12.3 t/s（8 线程） |
+| ik | `D:/ik-win/bin-d79124f/llama-server.exe`（ikawrakow CPU AVX2 自编译，d79124f；旧 c9643ae 在 `bin/`、1180df7 在 `bin-1180df7` 可回滚） | 纯 CPU；`build_command` 自动剔 `-ngl`/`--agent`/`--cache-reuse`，MTP 映射为 ik 原生语法 `mtp:n_max=1,p_min=0.0`；bench E4B ≈11.0 t/s（8 线程，d79124f 实测；Inkling pp55.9/tg10.7） |
 | tosh | （隐藏，Windows 无此引擎） | `pick_engine` 强制集 = {vanilla, ik}；UI 无 tosh 单选 |
 
 - `D:\ik` 是 mac Mach-O 产物（.dylib），Windows 不可用；Windows 版在 `D:\ik-win\`（CMake+MSVC 源码构建）。
@@ -22,7 +22,7 @@
 ```json
 {"models_dir": "D:/models",
  "vanilla_bin": "D:/llama-vulkan-x64-b12651/llama-server.exe",
- "ik_bin": "D:/ik-win/bin/llama-server.exe",
+ "ik_bin": "D:/ik-win/bin-d79124f/llama-server.exe",
  "image_bin": "C:/Users/dx/AppData/Local/LocModel/engines/sd/master-1106-532d2c1-vulkan/sd-cli.exe",
  "vram_override_gb": 8,
  "gpu_cache": {...}}
@@ -87,7 +87,7 @@ venv pyinstaller --noconfirm llama-shell.spec
 ## 7. 性能参考（本机 i5-12400F/32G/RX6600XT-8G）
 
 - 35B-A3B MoE（vanilla Vulkan）：本机天花板 ~15 t/s（CPU MoE 侧定）。
-- E4B（ik CPU AVX2）：≈12.3 t/s。
+- E4B（ik CPU AVX2，d79124f）：≈11.0 t/s（Inkling-2-Mini：pp55.9 / tg10.7）。
 - E4B（vanilla Vulkan b12374）：prefill ≈1005 t/s、decode ≈51 t/s（快于 ik 与 TQ3-HIP 包）。
 - **Inkling-2-Mini（16.5GB Q4_K，推理模型，11-23 A/B 实证）**：chat 路径先写思考块（`reasoning_content`，本次 ~50 token）再写答案；`--reasoning off` 只关 effort、不关模板自带思考。**max_tokens=48 < 思考块 → `content` 空串但 completion_tokens 已消耗**（= 主人"加载成功、输出失败"症状；b12374/b12650 同病，非版本缺陷）；≥256 正常出 `content`（实测 104/98 token 收尾 stop）。诊断此类问题看 `/v1/chat/completions` 全量 JSON 的 `reasoning_content` 字段，raw `/completion` 不走 jinja 模板、不能复现。预填速度调参 A/B（ctx/KV 量化/线程）结果见 11-23 对话。
 
