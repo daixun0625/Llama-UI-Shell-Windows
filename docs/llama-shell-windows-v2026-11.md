@@ -17,7 +17,7 @@
 - 文生图引擎（T2I/I2I 页）：`C:\Users\dx\AppData\Local\LocModel\engines\sd\master-1106-532d2c1-vulkan\sd-cli.exe`（LocModel 自带，flag 全支持：`-m -e -r --strength -v --offload` 等）。
 - 模型目录：文字 `D:/models`（含 mmproj/*.gguf），图片 `D:/models/image`（子目录=模型、`common\`=编码器/VAE 池、`loras\`=LoRA；与 mac `scan_image_models` 布局同构）。
 
-## 2. 配置文件（出货 dist\llama-shell\llama-shell-config.json）
+## 2. 配置文件（11-30 起：出货 exe → `%LOCALAPPDATA%\LlamaShell\llama-shell-config.json`；dev 仍在 src/ 目录）
 
 ```json
 {"models_dir": "D:/models",
@@ -34,13 +34,14 @@
 ## 3. 出货门禁（必须全过再打包）
 
 ```
-venv python src\test_regression.py     # 40 项全 PASS
+venv python src\test_regression.py     # 44 项全 PASS
 venv python src\_e2e_text.py           # GUI 驱动真实 ik 引擎对话+干净停止（11.9 t/s）
 venv python src\_e2e_img.py            # GUI 驱动 LocModel sd-cli 真实出图（z-image-turbo）
-taskkill /F /IM llama-shell.exe        # 先杀旧实例（锁 _internal\base_library.zip）
-venv pyinstaller --noconfirm llama-shell.spec
-重写入 dist\llama-shell\llama-shell-config.json + gui_state.json={}
-启动冒烟 45s：无 Traceback + gpu_cache 已写回
+关闭正在运行的 llama-shell（或 taskkill /F /IM llama-shell.exe，锁 _internal\*.dll）
+venv python src\rebuild_shell.py       # 备份 dist 用户 json → pyinstaller onedir → 恢复 → md5 校验
+# 用户数据已在 %LOCALAPPDATA%\LlamaShell（11-30 7cae8f0）：不再需要把 config 重注入 dist；
+# 出货前只核对 LOCALAPPDATA\LlamaShell\llama-shell-config.json 的 vanilla_bin/ik_bin 指向当前引擎目录
+启动冒烟 45s：无 Traceback + gpu_cache 已写回（写进 LOCALAPPDATA 的 config）
 ```
 
 回归 40 项 = 0.1 历史 1–10（按钮绑定/日志滚动/停止语义/引号/双轨不变量等）+ 0.2 新增（36 参数面板、FREE_EDIT_KEYS、MTP/LoRA 候选、build_image_command、sd-cli 检测、引擎旗标语义、图片页控件、moe-cache-mib、I2I `-r/--strength`、Windows 引擎单选恰为 ik/vanilla）。
@@ -131,3 +132,11 @@ venv pyinstaller --noconfirm llama-shell.spec
 ③ **门禁确定性（11-27 发现）**：b 目录被删后 src 配置悬空指 b12651 → #8 cmd 框空 → `splitlines()[0]` IndexError 崩掉整门（后续 26 项未跑）；`_e2e_text` 钉死 Q4_K_P，而 11-21 库里已换 Q6 → E2E 挂。修复：`test_regression.py` 头部 **hermetic 配置注入**（二进制缺失时注入临时配置→现存 b 目录/ik 兜底）+ #8 空 cmd 守卫（报 FAIL 不崩）+ e2e 按模型名前缀选、不钉量化档。
 ④ **新增 #17 回归 2 条**（hermetic：monkeypatch `_gh_get`，不碰真网络）：platform_asset 优先 vulkan / cpu 回落 + variant；upgrade_check 进度行 + 最新资产走 vulkan。门禁 = 回归 44 项全 PASS + E2E-A PASS。
 ⑤ **实测**：b12809 官方 win-vulkan（E4B-Q6、4k ctx、16.5 t/s，日志 `layer 0 … assigned to device Vulkan0`）；新构建烟测 ALIVE 45s + dist 6 键配置完整。此后 GUI 升级流装的都是 win-vulkan，variant 在日志/对话框可见；只有老 release 无 vulkan 资产才回落 cpu 且日志明示。
+
+## 13. 用户数据目录 + 旧引擎目录清理安全（11-30 主人令）
+
+主人：「每次更新引擎，用户的预设文件都丢失」+「我经常清理旧的引擎目录」。
+① **根因**：出货 exe 的预设/state/config 全在 `dist\llama-shell\`（exe 同级）——PyInstaller onedir 重建整目录清空，主人又常清引擎相关目录 → 每次更新引擎命名预设就丢（config 有"重建后重注入"兜底，预设没人管）。
+② **根治（`7cae8f0`）**：Windows 冻结构建用户数据 → **`%LOCALAPPDATA%\LlamaShell\`**（`llama-shell-config.json` / `gui_state.json` / `gui_presets.json`）；新 exe 首启把 exe 目录旧 json **一次性迁移**（`shutil.move`，新目录已存在则不动）；dev（`python gui.py`）与 macOS 保持原「随 exe 目录」布局。
+③ **清理安全**：清旧引擎目录（`D:\llama-vulkan-x64-b*`、`D:\ik-win\bin-*`）与重建 dist 应用目录都**碰不到**用户数据；唯一要维护的是 config 里 `vanilla_bin`/`ik_bin` 引擎路径键（引擎目录被删后应用只提示缺失，不崩）。
+④ **双保险**：`src\rebuild_shell.py`（备份 dist 用户 json → PyInstaller onedir → 恢复 → md5 校验，打印 `REBUILD_OK` 才算完）；裸跑 PyInstaller 前仍建议先过它。
