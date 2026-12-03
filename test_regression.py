@@ -143,6 +143,7 @@ check("双轨不变量(_shell_str→posix shlex 还原原始token)",
 
 # 6b) moe-cache-mib 语义 + 6c) 自由输入键
 import recommend as _rec
+import gguf_fast
 _hw = _rec.Hardware(ram_gb=32, physical_cores=8, logical_cores=16, cpu_brand="x",
                     gpus=[{"name": "g", "vram_gb": 8.0, "integrated": False, "usable_compute": True}],
                     ram_bw_gbps=50, metal_compute=False, vulkan_compute=True)
@@ -239,16 +240,27 @@ expect_36 = {"ngl", "threads", "cpu_moe", "moe_cache_mib", "batch", "ubatch", "n
 missing = expect_36 - set(app.pv)
 check("0.2 参数面板 36 项齐", not missing, f"missing={missing}")
 
-# 12) SKIP 含 mtp/lora（附属文件不进主模型库）+ MTP/LoRA 候选构建
+# 12) SKIP 过滤 lora/mmproj（附属文件不进主模型库）+ MTP 变体整模进库（11-28 主人令）
 tmpd = tempfile.mkdtemp(prefix="lshell_")
 for fn in ("real-model.gguf", "real-model-MTP.gguf", "adapter-lora.gguf", "mmproj-vision.gguf"):
     open(os.path.join(tmpd, fn), "w").close()
 found = [os.path.basename(st.get("path", "")) for st in gui.scan_models(tmpd)]
-check("SKIP 过滤 mtp/lora/mmproj", found == ["real-model.gguf"], str(found))
+check("SKIP 过滤 lora/mmproj，MTP 变体进库", found == ["real-model-MTP.gguf", "real-model.gguf"], str(found))
 mc, md, mm = gui._build_mtp_cands(tmpd)
 check("MTP 候选(off+文件)", md[0] == "off" and any("MTP" in x for x in md), str(md))
 lc, ld, lm = gui._build_lora_cands(tmpd)
 check("LoRA 候选(off+文件)", ld[0] == "off" and any("lora" in x for x in ld), str(ld))
+
+# 12b) 新量化码（PQ2_0 dt=142 等）未知 dtype 兜底：GB 列不得塌成 0.1G（11-28 主人令）
+_bonsai = os.path.join(r"D:\models", "Bonsai-2.5-27B-UNCENSORED-PQ2_0.gguf")
+if os.path.isfile(_bonsai):
+    _h = gguf_fast.parse_gguf_header(_bonsai)
+    _st = _rec.model_stats(_h)
+    _real_gb = os.path.getsize(_bonsai) / 2**30
+    check("未知 dtype 模型 GB 兜底(文件实长)", _st["file_gb"] >= _real_gb * 0.95,
+          f"file_gb={_st['file_gb']:.2f} 实长={_real_gb:.2f}")
+else:
+    print("  (skip) Bonsai 样例不在，未知 dtype 兜底检查跳过")
 
 # 13) 引擎旗标语义（ik 剥除 / MTP 引擎感知 / lora 仅 vanilla / cache_ram）
 ik_bin = gui.IK_ABS if os.path.exists(gui.IK_ABS) else r"D:\ik-win\bin\llama-server.exe"
@@ -259,7 +271,7 @@ cmd_ik = _rec.build_command(_st, _hw, _pl, ik_bin, 8080, "127.0.0.1",
 s_ik = " ".join(cmd_ik)
 check("ik 剥 -ngl/--agent/--cache-reuse",
       "-ngl" not in s_ik and "--agent" not in s_ik and "--cache-reuse" not in s_ik, s_ik[:120])
-check("MTP 引擎感知: ik → 专有语法", "--spec-type mtp:n_max=1,p_min=0.0" in s_ik, s_ik)
+check("MTP 引擎感知: ik → 专有语法", "--spec-type mtp:n_max=3,p_min=0.0" in s_ik, s_ik)
 check("lora 门控: ik 不下发", "--lora" not in s_ik)
 cmd_v = _rec.build_command(_st, _hw, _pl, "llama-server.exe", 8080, "127.0.0.1",
                            params={"ngl": "999", "spec_type": "mtp",
@@ -342,6 +354,187 @@ if sys.platform == "win32":
           and _info.get("latest_url") == "https://x/vulkan.zip"
           and _info.get("latest_variant") == "win-vulkan-x64",
           f"progress={_prog} latest={_info['latest_num']} url={_info.get('latest_url')}")
+
+    # 18) 11-30 清理旧引擎：rotate_engine_dirs vanilla/ik 各留最新 2 + 保护 config 指针与运行中引擎
+    #     （hermetic：monkeypatch 目录枚举 + 拦截 shutil.rmtree，不碰真实引擎目录）
+    import shutil as _sh
+    _real_wvb, _real_ikb = gui.win_vulkan_builds, gui.ik_engine_builds
+    _real_rmtree = _sh.rmtree
+    gui.win_vulkan_builds = lambda: [(103, r"D:\llama-vulkan-x64-b103"), (102, r"D:\llama-vulkan-x64-b102"),
+                                     (101, r"D:\llama-vulkan-x64-b101"), (100, r"D:\llama-vulkan-x64-b100")]
+    gui.ik_engine_builds = lambda: [r"D:\ik-win\bin-d", r"D:\ik-win\bin-c", r"D:\ik-win\bin-b"]
+    _rm_calls = []
+    _sh.rmtree = lambda p, **kw: _rm_calls.append(p)
+    try:
+        _dropped1 = gui.rotate_engine_dirs(keep=2, running_bin=None, cfg={
+            "vanilla_bin": r"D:\llama-vulkan-x64-b100\llama-server.exe",
+            "ik_bin": r"D:\ik-win\bin-b\llama-server.exe"})
+        # vanilla：留最新 2（b103/b102），b101 删；b100 被 config 指针保护保留。ik：bin-b 被保护 → 无删
+        _rm_calls.clear()
+        _dropped2 = gui.rotate_engine_dirs(keep=2, running_bin=r"D:\llama-vulkan-x64-b101\llama-server.exe", cfg={
+            "vanilla_bin": r"D:\llama-vulkan-x64-b103\llama-server.exe",
+            "ik_bin": r"D:\ik-win\bin-d\llama-server.exe"})
+        # vanilla：运行引擎在 b101 → 保护，b100 删；ik：config 指 bin-d，bin-b 成第三旧 → 删
+    finally:
+        gui.win_vulkan_builds, gui.ik_engine_builds = _real_wvb, _real_ikb
+        _sh.rmtree = _real_rmtree
+    check("清理旧引擎 rotate_engine_dirs（各留最新 2 + 保护 config 指针/运行中引擎，hermetic）",
+          _dropped1 == [("vanilla", r"D:\llama-vulkan-x64-b101")]
+          and _dropped2 == [("vanilla", r"D:\llama-vulkan-x64-b100"), ("ik", r"D:\ik-win\bin-b")],
+          f"dropped1={_dropped1} dropped2={_dropped2} rmtree_calls={_rm_calls}")
+
+    # 19) 12-01 主人令：日志标题右侧显示当前运行/加载引擎实际在用的模型（-m 参数，
+    #     非树选中/鼠标悬停）：label 挂在日志头行，_spawn 时写、进程退出时清（hermetic 只测写/清逻辑）
+    _lbl = getattr(app, "running_model_lbl", None)
+    _ok1 = _lbl is not None and _lbl.cget("text") == ""
+    gui.App._set_running_model_label(app, ["llama-server.exe", "--port", "8080",
+                                           "-m", r"D:\models\Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf"])
+    _m1 = _lbl.cget("text") if _lbl else "?"
+    gui.App._set_running_model_label(app, ["llama-server.exe", "--port", "8080"])   # 无 -m → 空
+    _m2 = _lbl.cget("text") if _lbl else "?"
+    gui.App._set_running_model_label(app, [])                                        # 退出 → 清
+    _m3 = _lbl.cget("text") if _lbl else "?"
+    _col = _lbl.cget("fg") if _lbl else "?"
+    check("12-01 日志标题右侧在用模型（-m 参数写/清 + 蓝字）",
+          _ok1 and _m1 == "Gemma4-26B-A4B-Uncensored-HauhauCS-Balanced-Q4_K_M" and _m2 == "" and _m3 == ""
+          and _col == "#1d4ed8",
+          f"init_empty={_ok1} with_m={_m1!r} no_m={_m2!r} cleared={_m3!r} fg={_col}")
+
+# 20) 12-03 Mac 规划器同步（agent-vault 台账）：MTP 显存头闸 / KV-FA 告警 /
+#     Plan-vs-Actual / ubatch 分档 / k8v16 / spec auto / 预填策略 / 右键菜单 / spec_type 迁移
+_hw16 = _rec.Hardware(ram_gb=32, physical_cores=8, logical_cores=16, cpu_brand="x",
+                      gpus=[{"name": "6800XT", "vram_gb": 16.0, "integrated": False, "usable_compute": True}],
+                      ram_bw_gbps=50, metal_compute=False, vulkan_compute=True)
+_st_mtp = dict(_st)
+_st_mtp.update({"name": "gemma4-26b-mtp", "file_gb": 15.5, "expert_gb": 10.0,
+                "mtp_layers": 1, "total_b": 26, "active_b": 4})
+_st_mtp_s = dict(_st_mtp)
+_st_mtp_s.update({"name": "small-mtp", "file_gb": 6.0, "expert_gb": 3.0,
+                  "total_b": 6, "active_b": 1})
+_pl16s = _rec.recommend(_st_mtp_s, _hw16, ctx=16384, kv_type="q8_0")
+_r_auto = _rec.resolve_spec(_st_mtp_s, _hw16, _pl16s, {"spec_type": "auto"}, "llama-server.exe")
+check("MTP头闸 auto+显存宽裕 → draft-mtp(n-max 6)",
+      _r_auto["value"] == "draft-mtp" and _r_auto["nmax_preset"] == "6" and not _r_auto["forced"],
+      f"val={_r_auto['value']} nmax={_r_auto['nmax_preset']} line={_r_auto['line']}")
+_pl8 = _rec.recommend(_st_mtp, _hw, ctx=32768, kv_type="q8_0")
+_r_dn = _rec.resolve_spec(_st_mtp, _hw, _pl8, {"spec_type": "auto"}, "llama-server.exe")
+check("MTP头闸 auto+显存不足 → 降级 off（downgraded）",
+      _r_dn["value"] == "off" and _r_dn["downgraded"],
+      f"val={_r_dn['value']} downgraded={_r_dn['downgraded']} line={_r_dn['line']}")
+_r_fx = _rec.resolve_spec(_st_mtp, _hw, _pl8, {"spec_type": "mtp"}, "llama-server.exe")
+check("MTP头闸 显式 mtp+显存不足 → 保留但 forced（⚠ 行）",
+      _r_fx["value"] == "draft-mtp" and _r_fx["forced"] and _r_fx["line"].startswith("⚠"),
+      f"val={_r_fx['value']} forced={_r_fx['forced']}")
+_r_cpu = _rec.resolve_spec(_st_mtp, _hw, _pl8, {"spec_type": "mtp"}, r"D:\ik-win\bin\llama-server.exe")
+check("MTP ik(CPU) 无显存上限恒放行 + n-max 3 预设",
+      _r_cpu["value"] == "mtp:n_max=3,p_min=0.0" and _r_cpu["headroom"]["ok"],
+      f"val={_r_cpu['value']}")
+# "auto" 永不原样下发（build_command 解析 + FLAG_MAP 守卫双保险）
+_c_auto = " ".join(_rec.build_command(_st_mtp_s, _hw16, _pl16s, "llama-server.exe", 8080, "127.0.0.1",
+                                      params={"spec_type": "auto"}))
+check("spec auto 解析后下发（无字面 auto）",
+      "--spec-type draft-mtp" in _c_auto and "--spec-draft-n-max 6" in _c_auto
+      and "auto" not in _c_auto, _c_auto[:160])
+
+# 20b) KV/FA 耦合告警
+check("KV量化+FA off → CPU attention 告警",
+      "CPU attention" in _rec.kv_fa_warning("q8_0", "f16", "off"))
+check("KV量化+FA on → 无告警", _rec.kv_fa_warning("q8_0", "f16", "on") == "")
+
+# 20c) Plan-vs-Actual（offloaded N/M + n_ctx_seq 解析与 diff）
+_act = _rec.parse_server_actuals("offloaded 245/260 tensors to GPU")
+_act2 = _rec.parse_server_actuals("ctx: n_ctx_seq = 32768")
+_all = dict(_act); _all.update(_act2)
+_diff = _rec.plan_actual_diff({"n_gpu_layers": -1, "ctx": 65536}, _all)
+check("Plan-vs-Actual diff 命中（offload 缺层 + ctx 被砍）",
+      "245/260" in _diff and "KV 被砍" in _diff and "32768" in _diff, _diff)
+check("Plan-vs-Actual 无差异 → 空",
+      _rec.plan_actual_diff({"n_gpu_layers": -1, "ctx": 32768},
+                            _rec.parse_server_actuals("offloaded 260/260 tensors to GPU")) == "")
+
+# 20d) ubatch 分档（oom→512；40B+ →1024；其余→2048）
+check("ubatch 分档（oom 512 / 40T 1024 / 35B 2048）",
+      _rec.pick_ub(_st_mtp, "good", True) == "512"
+      and _rec.pick_ub({"total_b": 40}, "good", False) == "1024"
+      and _rec.pick_ub(_st_mtp, "good", False) == "2048")
+# k8v16 档：显存宽裕（无 OOM 且 ideal/good）→ kv_v_reco=f16；OOM → 无 reco（q8_0/q8_0）
+_small = dict(_st_mtp); _small.update({"total_b": 4, "file_gb": 3.0, "expert_gb": 0.0,
+                                       "is_moe": False, "kv_bpt": 8.0, "mtp_layers": 0})
+_pl_s = _rec.recommend(_small, _hw16, ctx=32768, kv_type="q8_0")
+check("k8v16：宽裕时建议 V=f16", _pl_s.get("kv_v_reco") == "f16",
+      f"reco={_pl_s.get('kv_v_reco')} level={_pl_s.get('level')} oom={_pl_s.get('oom_risk')}")
+_pl_b = _rec.recommend(_st, _hw, ctx=32768, kv_type="q8_0")
+check("k8v16：OOM 模型无 V=f16 建议", not _pl_b.get("kv_v_reco"),
+      f"reco={_pl_b.get('kv_v_reco')} oom={_pl_b.get('oom_risk')}")
+
+# 20e) 预填注入策略：不自动注入 cpu_moe/moe_cache_mib；③ 区（ZONE3_KEYS）不被预填触碰
+_pre_moe = _rec.prefill(_st, _hw16)
+check("预填不注入 cpu_moe/moe_cache_mib（11-13 定规）",
+      "cpu_moe" not in _pre_moe and "moe_cache_mib" not in _pre_moe, str(_pre_moe))
+check("ZONE3_KEYS 恰好 12 键", len(gui.ZONE3_KEYS) == 12 and gui.ZONE3_KEYS <= set(app.pv))
+# GUI 层：③ 区用户显式值跨模型保留（_apply_prefill 不复位 ③、不覆盖 ①② 用户值）
+app._apply_prefill()   # 先正常预填一遍
+app.pv["temp"].set("0.3")                    # ③ 区用户显式值
+app.pv["ctx"].set("32768")                   # ② 区用户显式值
+app._apply_prefill()
+check("预填策略：③ 区不复位 + ①② 用户值优先",
+      app.pv["temp"].get() == "0.3" and app.pv["ctx"].get() == "32768")
+
+# 20f) spec_type 面板默认 auto + 右键菜单挂位 + 旧状态 off/default → auto 迁移
+check("spec_type 面板默认 auto", app.param_defaults.get("spec_type") == "auto",
+      app.param_defaults.get("spec_type"))
+check("右键菜单已挂（Combobox + 自定义框）",
+      getattr(app.widgets.get("ngl"), "_ctx_menu_built", False)
+      and getattr(app.ovr, "_ctx_menu_built", False))
+_key = app.tree.item(app.tree.get_children()[0], "values")[-1]
+_sd = json.load(open(gui.STATE_FILE, encoding="utf-8"))
+_old = _sd.get(_key)
+_sd[_key] = {"params": {"spec_type": "off"}, "engine": "vanilla", "port": "8080", "host": "127.0.0.1"}
+json.dump(_sd, open(gui.STATE_FILE, "w", encoding="utf-8"), ensure_ascii=False)
+try:
+    app.tree.selection_set(app.tree.get_children()[0]); app.tree.focus(app.tree.get_children()[0])
+    app._on_select(); pump(0.6)
+    _migrated = app.pv["spec_type"].get()
+finally:
+    if _old:
+        _sd[_key] = _old
+    else:
+        _sd.pop(_key, None)
+    json.dump(_sd, open(gui.STATE_FILE, "w", encoding="utf-8"), ensure_ascii=False)
+check("spec_type 旧状态 off → auto 迁移", _migrated == "auto", _migrated)
+
+# ===== 21) 12-04 主人令：输入框全右键菜单 / 规划器提示框滚动条 / 模型库最底行可触达 =====
+# 21a) 右键菜单覆盖全部输入控件（引擎条 / 目录 / 预设 / 图片页 / 端口 / 自定义框）
+_ctx_w = [app.vanilla_entry, app.ik_entry, app.dir_entry, app.preset_combo,
+          app.img_engine_entry, app.img_reserve_entry, app.img_out_entry,
+          app.lora_pick_dd, app.port_sb, app.host_cb, app.ovr]
+check("右键菜单覆盖全部输入框", all(getattr(w, "_ctx_menu_built", False) for w in _ctx_w))
+# 21b) 规划器提示框 = 可滚动 Text（12-04 由 Label 换 Text+滚动条；shim 保持 config 调用面）
+check("规划器提示框为 Text+滚动条",
+      isinstance(app.info_txt, tk.Text) and bool(app.info_txt.cget("yscrollcommand")))
+app.info.config(text="line1\nline2\nline3", fg="#123456")
+check("提示框 shim config(text/fg) 生效",
+      app.info_txt.get("1.0", "end").strip() == "line1\nline2\nline3"
+      and app.info_txt.cget("foreground") in ("#123456", "123456"))
+# 21c) 模型库行数自适应：11 个模型 → 11 行（最底行不再藏出框外）；20 → 封顶 16
+app.tree.delete(*app.tree.get_children())
+for i in range(11):
+    app.tree.insert("", "end", values=(f"M{i}",))
+app._fit_tree_height()
+check("模型库自适应 11 模型→11 行", app.tree._visible_rows == 11,
+      str(app.tree._visible_rows))
+for i in range(11, 20):
+    app.tree.insert("", "end", values=(f"X{i}",))
+app._fit_tree_height()
+check("模型库自适应封顶 16 行", app.tree._visible_rows == 16, str(app.tree._visible_rows))
+# 21d) 滚轮滚动悬停门（Enter 绑 bind_all / Leave 解绑；直调 handler，不走合成事件）
+check("模型库滚轮绑定在位", bool(app.tree.bind("<Enter>")) and bool(app.tree.bind("<Leave>")))
+app._tree_wheel_enter(None)
+_wl_bound = bool(app.root.tk.call("bind", "all", "<MouseWheel>"))
+app._tree_wheel_leave(None)
+_wl_unbound = not app.root.tk.call("bind", "all", "<MouseWheel>")
+check("滚轮悬停门（Enter 绑 / Leave 解绑）", _wl_bound and _wl_unbound,
+      f"bound={_wl_bound} unbound={_wl_unbound}")
 
 ROOT.destroy()
 print()

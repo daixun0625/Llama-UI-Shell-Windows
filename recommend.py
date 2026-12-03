@@ -447,10 +447,11 @@ def _parse_size(name: str) -> tuple[float, float]:
 
 
 # 量化 bytes/param（近似，用于由文件大小反推参数量）
+# 11-29 Mac 同步：PQ2_0(dt=141)/PTQ1_0(dt=143) Bonsai 系新量化（实测字节因子）
 QUANT_BYTES = {
     1: 2.0, 2: 0.56, 3: 0.56, 7: 1.06, 13: 0.44, 14: 0.55, 15: 0.57,
     16: 0.67, 17: 0.69, 18: 0.81, 31: 0.53, 32: 2.0, 38: 0.50, 39: 0.56,
-    42: 1.0,
+    42: 1.0, 141: 0.27, 143: 0.22,
 }
 
 
@@ -478,7 +479,14 @@ def model_stats(h) -> dict:
         act = tot * 0.11
     kv_bpt = getattr(h, "kv_bytes_per_token_f16", 0)
     ssm_state_gb = getattr(h, "ssm_state_bytes", 0) / GiB
-    other_gb = h.other_bytes / GiB
+    # 11-29 Mac 同步：tensor 扫描欠计（未知 dtype 计 0 字节）时按文件实长等比放大，
+    # 防专家占比失真（Bonsai 曾把 6.98G 读成 0.32G）
+    tensor_bytes = h.expert_bytes + h.other_bytes
+    scale = 1.0
+    if tensor_bytes > 0 and tensor_bytes < 0.9 * file_gb * GiB:
+        scale = file_gb * GiB / tensor_bytes
+    expert_gb = expert_gb * scale
+    other_gb = h.other_bytes / GiB * scale
     return {"name": name, "path": getattr(h, "path", ""), "file_gb": file_gb,
             "expert_gb": expert_gb, "other_gb": other_gb,
             "layers": layers, "is_moe": is_moe,
@@ -497,8 +505,10 @@ KV_TYPE_SCALE = {"f16": 1.0, "q8_0": 0.53, "q5_1": 0.38, "q5_0": 0.36,
                  "q4_1": 0.32, "q4_0": 0.30, "iq4_nl": 0.30, "turbo4": 0.25}
 
 
-def _kv_gb(st: dict, ctx: int, kv_type: str) -> float:
-    """KV 缓存估算（f16 几何 × 量化折算）——estimate() 与 prefill() 共用。"""
+def _kv_gb(st: dict, ctx: int, kv_type: str, kv_type_v: str | None = None) -> float:
+    """KV 缓存估算（f16 几何 × 量化折算）——estimate() 与 prefill() 共用。
+    12-03 Mac 同步：K/V 非对称（k8v16 档 K=q8_0 V=f16）→ 按两侧折算取加权，
+    kv_type_v 缺省 = 与 K 同档。"""
     kv_bpt = st.get("kv_bpt")
     total_b = st.get("total_b", 0)
     if kv_bpt:
@@ -506,12 +516,163 @@ def _kv_gb(st: dict, ctx: int, kv_type: str) -> float:
     else:
         per_k = 0.10 if total_b >= 25 else 0.08 if total_b >= 12 else 0.05
         kv_gb = per_k * ctx / 1024
-    return kv_gb * KV_TYPE_SCALE.get(kv_type, 0.30)
+    sc = KV_TYPE_SCALE.get(kv_type, 0.30)
+    sc_v = KV_TYPE_SCALE.get(kv_type_v, sc) if kv_type_v else sc
+    return kv_gb * (sc + sc_v) / 2.0
+
+
+# ---------------------------------------------------------------- 12-03 Mac 规划器同步（agent-vault 台账）
+
+def pick_ub(st: dict, level: str, oom_risk: bool = False) -> str:
+    """MoE ubatch 分档（12-03 台账 #6：40T 级 prefill 1024-2048 vs 35B prefill 2048；
+    oom_risk → 减半 512）。dense 模型不走分档（11-23 主人定规 -ub 2048 不动）。"""
+    if oom_risk:
+        return "512"
+    return "1024" if st.get("total_b", 0) >= 38 else "2048"
+
+
+def _mtp_draft_gb(st: dict) -> float:
+    """原生 MTP 头（draft）显存估算：MTP 层字节 ≈ 普通层的 0.6 倍（MTP 头带独立
+    FFN 但共享注意力投影；Gemma4-26B 实测 draft 240M ≈ 0.32G/层 × 0.6 量级）。"""
+    ml = st.get("mtp_layers", 0)
+    if not ml:
+        return 0.0
+    per_layer_gb = max(0.05, st.get("file_gb", 0.0) / max(1, st.get("layers", 0)))
+    return round(per_layer_gb * ml * 0.6, 2)
+
+
+def mtp_headroom(st: dict, hw: Hardware, plan: dict, draft_gb: float = 0.0) -> dict:
+    """MTP 显存头闸（12-03 台账 #1）：主模型（plan 预算）+ draft（MTP 头/独立文件）
+    + draft KV 是否还塞得进 VRAM。
+    返回 {"ok", "headroom_gb", "draft_gb", "note"}；CPU 引擎（ik）无显存上限 → 恒 ok。
+    调用方按 spec 面板值决定 auto 降级 / 显式强制 + 95% 告警。"""
+    draft_gb = draft_gb or _mtp_draft_gb(st)
+    used = plan.get("vram_need_gb", 0.0) + draft_gb + plan.get("kv_gb", 0.0) * 0.1
+    budget = plan.get("vram_budget_gb", 0.0)
+    headroom = round(budget - used, 2)
+    if not hw.has_gpu:
+        return {"ok": True, "headroom_gb": headroom, "draft_gb": draft_gb,
+                "note": "CPU 引擎无显存上限，MTP 头走 CPU"}
+    return {"ok": headroom >= 0.2, "headroom_gb": headroom, "draft_gb": draft_gb,
+            "note": ""}
+
+
+def kv_fa_warning(kv_type: str, kv_type_v: str, fa: str) -> str:
+    """KV 量化 + FA off → llama.cpp 回退 CPU attention（12-03 台账 #2）。"""
+    if str(fa).strip() != "off":
+        return ""
+    if kv_type in ("default", "f16") and str(kv_type_v) in ("default", "f16"):
+        return ""
+    return (f"ℹ KV 量化（ctk={kv_type}/ctv={kv_type_v}）+ FA off → 回退 CPU attention，"
+            f"prefill 会明显变慢；建议 flash-attn 选 on")
+
+
+def parse_server_actuals(text: str) -> dict:
+    """从 server 日志行解析实际加载值（12-03 台账 #3）：
+    offloaded N/M tensors、offloaded P%、n_ctx_seq=N。未命中返回空 dict。"""
+    out: dict = {}
+    m = re.search(r"offloaded\s+(\d+)\s*/\s*(\d+)\s*tensor", text)
+    if m:
+        out["off_n"], out["off_total"] = int(m.group(1)), int(m.group(2))
+    else:
+        m = re.search(r"offloaded\s+(\d+)%", text)
+        if m:
+            out["off_pct"] = int(m.group(1))
+    m = re.search(r"n_ctx_seq\s*=\s*(\d+)", text)
+    if m:
+        out["ctx_seq"] = int(m.group(1))
+    return out
+
+
+def plan_actual_diff(plan: dict, actuals: dict) -> str:
+    """plan（规划值）vs actuals（server 实载）一句话 diff；无差异返回 ''。"""
+    if not actuals:
+        return ""
+    bits = []
+    if "off_n" in actuals:
+        want = plan.get("n_gpu_layers", 0)
+        got, tot = actuals["off_n"], actuals["off_total"]
+        if tot and want in (0, -1) and got < tot:
+            bits.append(f"实际 offload {got}/{tot} tensors（规划全层）→ GPU 覆盖低于预期")
+        elif tot and want > 0 and got > want:
+            bits.append(f"实际 offload {got}/{tot}（规划 ngl={want}）→ 超出规划")
+    if "ctx_seq" in actuals:
+        want_ctx = plan.get("ctx", 0)
+        if want_ctx and actuals["ctx_seq"] < want_ctx:
+            bits.append(f"实际 ctx {actuals['ctx_seq']} < 规划 {want_ctx}（KV 被砍）")
+    return "；".join(bits)
+
+
+def resolve_spec(st: dict, hw: Hardware, plan: dict, p: dict, binary: str) -> dict:
+    """12-03 MTP 统一（agent-vault 台账）：把面板 spec_type 概念值解析成实际下发值，
+    并套 MTP 显存头闸（mtp_headroom）。build_command 与 GUI 显示共用（防两处漂移）。
+
+    规则：
+    - "auto"（面板新默认）：MTP 模型 → 设备预设（GPU vanilla n-max 6 / CPU ik n-max 3）；
+      非 MTP 模型 → off
+    - 显式 mtp/draft-mtp：MTP 模型上同样套设备预设（n-max 预设只在用户未设时注入）；
+      显存头闸不过 → 保留但 forced=True（GUI ⚠ 行，95% VRAM 告警）
+    - auto + 头闸不过 → downgraded=True（值落 off，GUI ℹ 行）
+    - ngram-* 概念直接透传（无头闸）；"auto" 永不作为下发值
+    返回 {"value","nmax_preset","headroom","downgraded","forced","line"}。"""
+    ik = _is_ik_binary(binary)
+    has_mtp = st.get("mtp_layers", 0) > 0
+    concept = str(p.get("spec_type", "")).strip()
+    nmax_user = str(p.get("spec_draft_n_max", "default")).strip()
+    draft_gb = 0.0
+    dm = str(p.get("spec_draft_model", "")).strip()
+    if dm not in ("", "off", "auto", "default", "不配置"):
+        try:
+            draft_gb = os.path.getsize(dm) / GiB
+        except Exception:
+            draft_gb = 0.5
+    head = mtp_headroom(st, hw, plan, draft_gb)
+    # 12-03 台账：ik 是纯 CPU 引擎——MTP 头走 CPU，不受 VRAM 上限约束 → 恒放行
+    if ik:
+        head["ok"] = True
+        head["note"] = "CPU 引擎（ik）MTP 头走 CPU，无显存上限"
+
+    if concept in ("", "default", "不配置"):
+        concept = "off"
+    if concept in ("mtp", "draft-mtp", "auto"):
+        on_mtp_model = has_mtp or dm not in ("", "off", "auto", "default", "不配置")
+        if concept == "auto":
+            if not on_mtp_model:
+                return {"value": "off", "nmax_preset": None, "headroom": head,
+                        "downgraded": False, "forced": False,
+                        "line": "ℹ MTP: auto→off（模型无 MTP 头且未配独立 MTP 文件）"}
+            if not head["ok"]:
+                return {"value": "off", "nmax_preset": None, "headroom": head,
+                        "downgraded": True, "forced": False,
+                        "line": f"ℹ MTP: auto→off（显存头余 {head['headroom_gb']:+.1f}g 不足，draft ~{head['draft_gb']:.1f}g）"}
+        preset = "mtp" if (ik and concept in ("mtp", "auto")) else ("draft-mtp" if not ik or concept == "draft-mtp" else "mtp")
+        if ik:
+            nm = nmax_user if nmax_user not in ("", "default", "不配置") else "3"
+            value = f"mtp:n_max={nm},p_min=0.0"
+            nmax_preset = None
+        else:
+            value = "draft-mtp"
+            nmax_preset = None if nmax_user not in ("", "default", "不配置") else "6"
+        forced = (concept in ("mtp", "draft-mtp")) and not head["ok"]
+        if forced:
+            line = (f"⚠ MTP: 强制 {value}（显存头余 {head['headroom_gb']:+.1f}g，"
+                    f"VRAM 95% 告警，有 OOM 风险）")
+        elif head["ok"] and head.get("note"):
+            line = f"✓ MTP: {value}" + (f"（n-max {nmax_preset}）" if nmax_preset else "") + f"（{head['note']}）"
+        else:
+            line = f"✓ MTP: {value}" + (f"（n-max {nmax_preset}，头余 {head['headroom_gb']:+.1f}g）" if nmax_preset else f"（头余 {head['headroom_gb']:+.1f}g）")
+        return {"value": value, "nmax_preset": nmax_preset, "headroom": head,
+                "downgraded": False, "forced": forced, "line": line}
+    # ngram-* / 其它具体值：透传；显式 off 无 MTP 行（用户选择不解释）
+    line = "" if concept == "off" else f"✓ 投机解码: {concept}（未走 MTP 头闸）"
+    return {"value": concept, "nmax_preset": None, "headroom": head,
+            "downgraded": False, "forced": False, "line": line}
 
 
 def estimate(st: dict, ctx: int, kv_type: str, hw: Hardware,
              ncmoe_override: int | None = None,
-             vram_reserve_gb: float = 1.0) -> dict:
+             vram_reserve_gb: float = 1.0,
+             kv_type_v: str | None = None) -> dict:
     file_gb, expert_gb = st["file_gb"], st["expert_gb"]
     layers, is_moe, total_b, active_b = st["layers"], st["is_moe"], st["total_b"], st["active_b"]
     kv_bpt = st["kv_bpt"]
@@ -519,10 +680,12 @@ def estimate(st: dict, ctx: int, kv_type: str, hw: Hardware,
     vram_budget = max(0.0, hw.vram_gb - vram_reserve_gb)
     bw_vram = 384.0 if hw.has_gpu else hw.ram_bw_gbps   # 有显存按 HBM/独显带宽
 
-    kv_gb = _kv_gb(st, ctx, kv_type)
+    kv_gb = _kv_gb(st, ctx, kv_type, kv_type_v)
     compute_gb = 0.9 + total_b * 0.012
 
-    out: dict = {"ctx": ctx, "kv_type": kv_type, "kv_gb": round(kv_gb, 2),
+    out: dict = {"ctx": ctx, "kv_type": kv_type,
+                 "kv_type_v": kv_type_v or kv_type,
+                 "kv_gb": round(kv_gb, 2),
                  "vram_budget_gb": round(vram_budget, 2), "warnings": []}
 
     if not is_moe:
@@ -622,6 +785,15 @@ def estimate(st: dict, ctx: int, kv_type: str, hw: Hardware,
                    gpu_experts_gb=round(g_exp, 1), cpu_experts_gb=round(c_exp, 1),
                    hints=hints,
                    warnings=warns)
+        # 12-03 Mac 同步：ubatch 分档 + 热专家缓存推荐值（只进信息面板/自定义框，
+        # 11-13 定规：不自动注入命令行）
+        out["ubatch_reco"] = pick_ub(st, lvl, oom_risk)
+        out["moe_cache_reco"] = ""
+        for h in hints or []:
+            m = re.search(r"--moe-cache-mib\s*≤\s*(\d+)", h)
+            if m:
+                out["moe_cache_reco"] = m.group(1)
+                break
         return out
 
     # 无 GPU 的 MoE：experts 全走 CPU
@@ -639,17 +811,24 @@ def estimate(st: dict, ctx: int, kv_type: str, hw: Hardware,
 # ---------------------------------------------------------------- 上下文推荐
 
 def recommend(st: dict, hw: Hardware, ctx: int | None = None,
-              kv_type: str | None = None, ncmoe: int | None = None) -> dict:
-    """主入口：自动选 ctx/KV，输出完整推荐。st = model_stats(h)。"""
+              kv_type: str | None = None, ncmoe: int | None = None,
+              kv_type_v: str | None = None) -> dict:
+    """主入口：自动选 ctx/KV，输出完整推荐。st = model_stats(h)。
+    12-03 Mac 同步：kv_type_v 缺省=与 K 同档；k8v16 质量档 → 无 OOM 且 ideal/good
+    时建议 V=f16（kv_v_reco），OOM 一律 q8_0/q8_0（台账最终决定）。"""
     ctx = ctx or 16384
     kv = kv_type or "q8_0"  # 默认档位 q8_0（显存友好、精度损失极小）
-    trial = estimate(st, ctx, kv, hw, ncmoe_override=ncmoe)
+    trial = estimate(st, ctx, kv, hw, ncmoe_override=ncmoe, kv_type_v=kv_type_v)
     if trial.get("vram_need_gb", 0) > trial.get("vram_budget_gb", 1e9) * 0.98 and kv == "f16":
-        trial2 = estimate(st, ctx, "q8_0", hw, ncmoe_override=ncmoe)
+        trial2 = estimate(st, ctx, "q8_0", hw, ncmoe_override=ncmoe, kv_type_v=kv_type_v)
         if trial2.get("ram_need_gb", 0) <= trial.get("ram_need_gb", 1e9) + 2:
             trial = trial2
             trial["warnings"] = ["KV 降为 q8_0 以保证内存余量（精度损失很小）"] + list(trial2.get("warnings", []))
     trial["model"] = st["name"]
+    # k8v16 档：显存宽裕（无 OOM 且 ideal/good）→ V 侧升 f16 提精度；紧张维持 q8_0/q8_0
+    if not trial.get("oom_risk") and trial.get("level") in ("ideal", "good") \
+            and not kv_type_v:
+        trial["kv_v_reco"] = "f16"
     return trial
 
 
@@ -674,8 +853,11 @@ FLAG_MAP = {
     # K/V 分开设（b12212 实测 -ctk/-ctv）；GUI 旧键 cache_type 由 GUI 层迁移到 k/v
     "cache_type_k": lambda v: ["--cache-type-k", str(v)] if str(v).strip() not in ("", "default", "不配置") else None,
     "cache_type_v": lambda v: ["--cache-type-v", str(v)] if str(v).strip() not in ("", "default", "不配置") else None,
-    # MTP（Multi-Token Prediction）投机解码，b12212 vanilla 实测支持
-    "spec_type": lambda v: ["--spec-type", str(v)] if str(v).strip() not in ("", "off", "none", "default", "不配置") else None,
+    # MTP（Multi-Token Prediction）投机解码；"auto" 是面板概念值，build_command 解析后
+    # 永不原样下发（12-03 台账：FLAG_MAP "auto" 守卫）
+    "spec_type": lambda v: ["--spec-type", str(v)] if str(v).strip() not in ("", "off", "none", "default", "auto", "不配置") else None,
+    # 11-29 Mac 同步：--n-cpu-moe 高级键（面板无控件，走预设/导入；0/auto=省略）
+    "ncpu_moe": lambda v: ["--n-cpu-moe", str(v)] if str(v).strip() not in ("", "0", "auto", "default", "不配置") else None,
     "spec_draft_model": lambda v: ["--spec-draft-model", str(v)] if str(v).strip() not in ("", "off", "auto", "default", "不配置") else None,
     # --lora 适配器（文本主模型 LoRA，如 inkling2-mini）；仅 vanilla 引擎可用，非 vanilla 在 build_command 剥掉
     "lora": lambda v: ["--lora", str(v)] if str(v).strip() not in ("", "off", "auto", "default", "不配置") else None,
@@ -891,10 +1073,14 @@ def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
         p = dict(p)
         p["cache_type_k"] = p.pop("cache_type")
         p["cache_type_v"] = p["cache_type_k"]
-    # MTP 引擎感知：面板概念 "mtp" → ik 用 "mtp:n_max=1,p_min=0.0"，vanilla/tosh 用 "draft-mtp"
-    if str(p.get("spec_type", "")).strip() == "mtp":
-        p = dict(p)
-        p["spec_type"] = "mtp:n_max=1,p_min=0.0" if _is_ik_binary(binary) else "draft-mtp"
+    # 12-03 Mac MTP 统一同步：spec 概念值（auto/off/mtp/draft-mtp/ngram-*）统一解析 +
+    # MTP 显存头闸，resolve_spec 是与 GUI 显示共用的唯一解析源；"auto" 永不原样下发
+    _rs = resolve_spec(st, hw, plan, p, binary)
+    p = dict(p)
+    p["spec_type"] = _rs["value"]
+    if _rs.get("nmax_preset") and str(p.get("spec_draft_n_max", "default")).strip() in ("", "default", "不配置"):
+        p["spec_draft_n_max"] = _rs["nmax_preset"]
+    plan.setdefault("spec_decision", _rs)   # 决策结果（✓/ℹ/⚠ 行、downgraded/forced）供 GUI/测试取用
     spec_on = str(p.get("spec_type", "off")).strip() not in ("", "off", "none", "default", "不配置")
     is_tosh = "ToshLLM" in binary
     for key, val in p.items():
@@ -1059,19 +1245,13 @@ def engine_binary(engine: str) -> str:
 CTX_PREFILL_CANDS = [65536, 32768, 16384, 8192, 4096]
 
 
-def _moe_cache_mib_from_hints(hints) -> str:
-    """从 hint 文本提取 --moe-cache-mib 上限（MiB）。无缓存余量则返回 ''。"""
-    import re
-    for h in hints or []:
-        m = re.search(r"--moe-cache-mib\s*≤\s*(\d+)", h)
-        if m:
-            return m.group(1)
-    return ""
-
-
 def prefill(st: dict, hw: Hardware, kv_type: str = "q8_0") -> dict:
     """每模型自动优化预填值：尽量把模型/专家装进显存（提速），并取装得下的最大 ctx。
     返回面板 key 的 dict，GUI 在模型无持久记录时以它作 *可编辑* 默认值。
+
+    12-03 Mac 同步（注入策略）：只预填 ①② 区键；不自动注入 cpu_moe/moe_cache_mib
+    （11-13 定规：--n-cpu-moe 不自动注入，推荐值走信息面板/自定义框）；③ 区
+    （采样/思考）由 GUI 层 ZONE3_KEYS 保护，永不被预填复位。
 
     社区经验来源（2026-11，RX 6600 8GB VRAM / macOS Metal）：
     - MoE (Qwen3-35B-A3B)：-ngl 999 + --n-cpu-moe 32 + q8_0 KV + fa=on
@@ -1112,26 +1292,25 @@ def prefill(st: dict, hw: Hardware, kv_type: str = "q8_0") -> dict:
     # 默认参数（11-23 主人定规：统一 -b 2048 -ub 2048、cache-ram 4096；
     # 图像 min/max 走面板默认 1024/2048。历史 MoE 最佳 -b 4096 -ub 1024 如需可面板手改）
     _batch, _ubatch = ("2048", "2048")
+    if st.get("is_moe"):
+        _ubatch = p.get("ubatch_reco") or _ubatch   # 12-03 台账 #6：MoE ubatch 分档（oom→512/40T→1024/其它→2048）
     pre = {
         "ctx": str(p.get("ctx", c)),
         "cache_type_k": p.get("kv_type", "q8_0"),
-        "cache_type_v": p.get("kv_type", "q8_0"),
+        # 12-03 台账 #5 k8v16 档：显存宽裕（无 OOM 且 ideal/good）→ V 侧升 f16；OOM 一律 q8_0/q8_0
+        "cache_type_v": p.get("kv_v_reco") or p.get("kv_type", "q8_0"),
         "flash_attn": "on",          # 默认 on（11-22 主人定）：MoE 受益大，dense/GPU 有益，纯 CPU 上是 no-op 无害
         "threads": "8",          # 本机 -t8 最优（i5 6P/12T；-t12 超订掉速）
         "batch": _batch,
         "ubatch": _ubatch,
         "cache_ram": "4096",     # KV 缓存 RAM 上限（MiB，是上限非预占；11-23 主人定 4096）
-        "cpu_moe": "off",
         "agent": "on",
         "jinja": "on",
     }
     if st.get("is_moe"):
         pre["ngl"] = "999"
-        # 11-5 起面板无 n-cpu-moe 数字参数；11-13 定规后 build_command 不再自动
-        # 注入 --n-cpu-moe（OOM 风险见 estimate() 的 oom_risk 提示，用户手动加自定义框）
-        mib = _moe_cache_mib_from_hints(p.get("hints"))
-        if mib:
-            pre["moe_cache_mib"] = mib
+        # 11-13/11-29/12-03 定规：不自动注入 --n-cpu-moe / cpu_moe / moe_cache_mib。
+        # 热专家缓存推荐值（moe_cache_reco）由 GUI 信息面板/自定义框展示，用户手动采纳。
     else:
         ngl = p.get("n_gpu_layers", 0)
         if ngl > 0:

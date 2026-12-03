@@ -139,6 +139,10 @@ FREE_EDIT_KEYS = {"ngl", "threads", "spec_draft_model", "spec_draft_n_max", "spe
                   "mmproj", "mmproj_device", "lora",
                   "moe_cache_mib", "cache_ram"}   # moe_cache_mib/cache_ram 允许输入候选表之外的具体数字
 
+# 12-03 Mac 同步：③ 区（采样/思考）12 键——预填不复位/不叠加（用户采样设定跨模型保留）
+ZONE3_KEYS = {"temp", "top_k", "top_p", "min_p", "repeat_penalty", "presence_penalty",
+              "frequency_penalty", "seed", "repeat_last_n", "reasoning", "reasoning_effort", "jinja"}
+
 def _build_mtp_cands(models_dir: str) -> tuple:
     """返回 (MTP_CANDS, MTP_DISPLAY, MTP_MAP)。
     MTP 独立 draft 文件自动识别（同视觉塔逻辑）：文件名含 'mtp'（大小写不敏感）即命中，
@@ -404,6 +408,49 @@ def rotate_win_vulkan_builds(keep_num: int, running_bin: str = None) -> list:
             continue
         _sh.rmtree(p, ignore_errors=True)
         dropped.append(p)
+    return dropped
+
+
+def ik_engine_builds() -> list:
+    """ik 版本化 bin 目录清单（当前 ik bin 目录的兄弟 bin*/bin-XXXXXX，含 llama-server.exe 才计），
+    按目录 mtime 降序（最新在前）。11-30 主人令：清理旧引擎保留最新 2 个。"""
+    root = os.path.dirname(os.path.dirname(IK_ABS or IK_BIN_DEFAULT))
+    out = []
+    if os.path.isdir(root):
+        for d in os.listdir(root):
+            full = os.path.join(root, d)
+            if (d == "bin" or d.startswith("bin-")) \
+               and os.path.isdir(full) and os.path.isfile(os.path.join(full, _LLAMA_SRV)):
+                out.append(full)
+    out.sort(key=lambda p: os.path.getmtime(p), reverse=True)
+    return out
+
+
+def rotate_engine_dirs(keep: int = 2, running_bin: str = None, cfg: dict = None) -> list:
+    """通用引擎目录轮转清理（11-30 主人令：保留最新+次新 2 个，不必手动删）：
+    vanilla（D:\\llama-vulkan-x64-bNNNN）与 ik（D:\\ik-win\\bin*）各保留最新 keep 个，
+    且保护 config 指针所指目录与正在运行引擎所在目录；其余删除。
+    返回实际删除的 [(family, 目录), ...]。"""
+    import shutil as _sh
+    cfg = cfg if cfg is not None else _load_config()
+    prot = set()
+    for key in ("vanilla_bin", "ik_bin"):
+        p = (cfg.get(key) or "").strip()
+        if p:
+            prot.add(os.path.abspath(os.path.dirname(p)))
+    if running_bin:
+        prot.add(os.path.abspath(os.path.dirname(running_bin)))
+    dropped = []
+    def _drop(paths_newest_first, family):
+        keep_set = {os.path.abspath(x) for x in paths_newest_first[:keep]} | prot
+        for p in paths_newest_first:
+            if os.path.abspath(p) in keep_set:
+                continue
+            if os.path.isdir(p):
+                _sh.rmtree(p, ignore_errors=True)
+            dropped.append((family, p))
+    _drop([p for _, p in win_vulkan_builds()], "vanilla")
+    _drop(ik_engine_builds(), "ik")
     return dropped
 
 
@@ -807,6 +854,27 @@ def build_image_command(model: dict, p: dict, out_dir: str, img_engine: str,
     return cmd, out
 
 
+class _InfoBox:
+    """12-04 主人令：规划器提示框 Label→Text+滚动条 shim——
+    既有调用点 self.info.config(text=..., fg=...) 全部不变，底层换可滚动 Text。"""
+
+    def __init__(self, txt):
+        self._t = txt
+
+    def config(self, **kw):
+        t = kw.pop("text", None)
+        fg = kw.pop("fg", None) or kw.pop("foreground", None)
+        if fg:
+            self._t.configure(foreground=fg)
+        if t is not None:
+            self._t.configure(state="normal")
+            self._t.delete("1.0", "end")
+            self._t.insert("1.0", t)
+            self._t.configure(state="disabled")
+            self._t.yview_moveto(0)
+        return self
+
+
 class App:
     def __init__(self, root: tk.Tk):
         self.root = root
@@ -818,6 +886,7 @@ class App:
         self._auto_retried = False
         self._last_cmd = ""
         self._upgrading = False     # llama.cpp 联网升级进行中（查/下载/安装）
+        self._cleanup_busy = False  # 「清理旧引擎」轮转删除进行中（11-30）
         self._running_bin = None    # 正在运行引擎的二进制路径（轮次删除旧版时保护在用版本）
         self._user_stopped = False  # 本次进程是否用户主动停止（停止后的 rc!=0 不算崩溃）
         # Windows 高 DPI：固定像素布局常量按窗口 DPI 缩放（175% 屏 ×1.75），
@@ -975,22 +1044,34 @@ class App:
         self._track_row(engbar, fill="x", padx=8, pady=(0, 2))
         ttk.Label(engbar, text="vanilla:", width=8, anchor="w").pack(side="left")
         self.vanilla_var = tk.StringVar(value=VANILLA_ABS)
-        ttk.Entry(engbar, textvariable=self.vanilla_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self.vanilla_entry = ttk.Entry(engbar, textvariable=self.vanilla_var)
+        self.vanilla_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self._bind_context_menu(self.vanilla_entry)   # 12-04 主人令：所有输入框右键 复制/剪切/粘贴/全选
         ttk.Button(engbar, text="…", width=3,
                    command=lambda: self._browse_engine("vanilla")).pack(side="left", padx=(0, 4))
         # llama.cpp 联网升级按钮（11-23 主人令：不单独占行，移至 vanilla ⋯ 右边；版本信息走日志）
         self.upg_btn = ttk.Button(engbar, text="检查并升级", width=10,
                                   command=self._on_upgrade_click)
         self.upg_btn.pack(side="left", padx=(0, 6))
+        # 清理旧引擎（11-30 主人令：vanilla/ik 各留最新 2 个目录，不必手动删；保护 config 指针与运行中引擎）
+        self.cleanup_btn = ttk.Button(engbar, text="清理旧引擎", width=8,
+                                      command=self._on_cleanup_click)
+        self.cleanup_btn.pack(side="left", padx=(0, 6))
         self.tosh_var = tk.StringVar(value=TOSH_ABS)
         if not IS_WIN:   # tosh（Metal）仅 macOS；Windows 双引擎基座隐藏此行（变量保留，供 _apply_engbar 等）
             ttk.Label(engbar, text="tosh:", width=6, anchor="w").pack(side="left")
-            ttk.Entry(engbar, textvariable=self.tosh_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+            self.tosh_entry = ttk.Entry(engbar, textvariable=self.tosh_var)
+            self.tosh_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+            self._bind_context_menu(self.tosh_entry)   # 12-04 主人令
             ttk.Button(engbar, text="…", width=3,
                        command=lambda: self._browse_engine("tosh")).pack(side="left", padx=(0, 6))
+        else:
+            self.tosh_entry = None
         ttk.Label(engbar, text="ik:", width=5, anchor="w").pack(side="left")
         self.ik_var = tk.StringVar(value=IK_ABS)
-        ttk.Entry(engbar, textvariable=self.ik_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self.ik_entry = ttk.Entry(engbar, textvariable=self.ik_var)
+        self.ik_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self._bind_context_menu(self.ik_entry)   # 12-04 主人令
         ttk.Button(engbar, text="…", width=3,
                    command=lambda: self._browse_engine("ik")).pack(side="left", padx=(0, 6))
         ttk.Button(engbar, text="应用", width=5,
@@ -1005,8 +1086,9 @@ class App:
         self.dirbar = dirbar      # 顶层引擎条（engbar/img_engbar）切页归位锚点
         ttk.Label(dirbar, text="模型库:", width=8, anchor="w").pack(side="left")
         self.dir_var = tk.StringVar(value=self.models_dir)
-        dir_entry = ttk.Entry(dirbar, textvariable=self.dir_var)
-        dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self.dir_entry = ttk.Entry(dirbar, textvariable=self.dir_var)
+        self.dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 4))
+        self._bind_context_menu(self.dir_entry)   # 12-04 主人令
         ttk.Button(dirbar, text="浏览…", width=8,
                    command=self._browse_models_dir).pack(side="left")
 
@@ -1058,9 +1140,20 @@ class App:
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._on_select())
+        # 12-04 主人令：模型库滚轮滚动（悬停才绑，不影响其它区域）——行数超框时
+        # 最底行可触达（修复"最底一个模型无法选中"：无滚轮 + 滚动余量仅 22px）
+        def _tree_wheel(e):
+            self.tree.yview("scroll", -int(e.delta / 120) * 3, "units")
+        self._tree_wheel_enter = lambda _e: root.bind_all("<MouseWheel>", _tree_wheel)
+        self._tree_wheel_leave = lambda _e: root.unbind_all("<MouseWheel>")
+        self.tree.bind("<Enter>", self._tree_wheel_enter)
+        self.tree.bind("<Leave>", self._tree_wheel_leave)
 
         # 日志：最底部固定（文字页；图片页同槽换图像预览区 img_previewf）
-        logf = ttk.LabelFrame(leftcol, text=" 日志 ")
+        # 12-01 主人令：标题行右侧显示当前运行/加载引擎实际在用的模型（-m 参数，
+        # 非树选中/鼠标悬停）→ labelwidget 自管头行：左「日志」+ 右「模型名」
+        log_head = tk.Frame(leftcol)
+        logf = ttk.LabelFrame(leftcol, labelwidget=log_head)
         logf.pack(side="bottom", fill="both", pady=(4, 0))
         self.logf = logf
         self._track_row(logf, side="bottom", fill="both", pady=(4, 0))
@@ -1072,6 +1165,11 @@ class App:
         self.log.configure(yscrollcommand=log_sb.set)
         self.log.pack(side="left", fill="both", expand=True)
         log_sb.pack(side="right", fill="y")
+        # 标题行：左「日志」（ttk 原生外观不变）+ 右「当前在用模型」（12-01 主人令）
+        ttk.Label(log_head, text=" 日志 ").pack(side="left")
+        self.running_model_lbl = tk.Label(log_head, text="", anchor="e",
+                                           fg="#1d4ed8", font=(MONO, 11))   # 蓝字（12-01 主人令）
+        self.running_model_lbl.pack(side="right")
 
         # 右列
         right = ttk.Frame(mid)
@@ -1097,12 +1195,16 @@ class App:
                             command=self._refresh_recommend).pack(side="left", padx=(10, 0))
         ttk.Label(f_eng, text="端口").pack(side="left", padx=(12, 2))
         self.port_var = tk.StringVar(value="8080")
-        ttk.Spinbox(f_eng, from_=1000, to=65535, textvariable=self.port_var,
-                   width=7).pack(side="left")
+        self.port_sb = ttk.Spinbox(f_eng, from_=1000, to=65535, textvariable=self.port_var,
+                                   width=7)
+        self.port_sb.pack(side="left")
+        self._bind_context_menu(self.port_sb)   # 12-03 台账 #8
         ttk.Label(f_eng, text="Host").pack(side="left", padx=(12, 2))
         self.host_var = tk.StringVar(value="127.0.0.1")
-        ttk.Combobox(f_eng, textvariable=self.host_var,
-                     values=["127.0.0.1", "0.0.0.0"], width=10, state="readonly").pack(side="left")
+        self.host_cb = ttk.Combobox(f_eng, textvariable=self.host_var,
+                                     values=["127.0.0.1", "0.0.0.0"], width=10, state="readonly")
+        self.host_cb.pack(side="left")
+        self._bind_context_menu(self.host_cb)   # 12-03 台账 #8
         # 工作模式：覆盖/清空（Windows spec 两种模式）
         ttk.Label(f_eng, text="模式").pack(side="left", padx=(12, 2))
         self.clear_mode_var = tk.StringVar(value="override")
@@ -1158,7 +1260,7 @@ class App:
                 ("cache_type_v", "V量化 -ctv",
                  ["default", "f16", "q8_0", "q5_1", "q5_0", "q4_0", "iq4_nl"], "q8_0"),
                 ("spec_type", "MTP/投机解码 -st",
-                 ["default", "off", "mtp", "ngram-simple", "ngram-cache"], "off"),
+                 ["default", "auto", "off", "draft-mtp", "mtp", "ngram-simple", "ngram-cache"], "auto"),
                 ("spec_draft_model", "MTP draft -md",
                  ["default", "off"] + MTP_DISPLAY[1:], "default"),
                 ("spec_draft_n_max", "MTP n-max",
@@ -1216,6 +1318,7 @@ class App:
                     cb = ttk.Combobox(col, textvariable=var, values=choices, width=12)
                     cb.grid(row=i, column=1, sticky="e", padx=2)
                     self.widgets[key] = cb
+                    self._bind_context_menu(cb)   # 12-03 台账 #8：右键 复制/剪切/粘贴/全选
                 else:
                     # ttk.OptionMenu 吞首项：必须垫首 "default"
                     om = ttk.OptionMenu(col, var, "default", *choices)
@@ -1237,6 +1340,7 @@ class App:
         self.preset_combo = ttk.Combobox(f_ps, textvariable=self.preset_var,
                                          width=18, state="readonly")
         self.preset_combo.pack(side="left", padx=2)
+        self._bind_context_menu(self.preset_combo)   # 12-04 主人令
         ttk.Button(f_ps, text="加载", width=4, command=self._preset_load).pack(side="left")
         ttk.Button(f_ps, text="另存为…", width=7, command=self._preset_save_as).pack(side="left", padx=2)
         ttk.Button(f_ps, text="删除", width=4, command=self._preset_delete).pack(side="left")
@@ -1255,6 +1359,7 @@ class App:
         self.ovr = tk.Text(f_ovr, height=2, wrap="word", font=(MONO, 11))
         self.ovr.pack(fill="x", padx=4, pady=2)
         self.ovr.bind("<KeyRelease>", self._on_ovr_edit)
+        self._bind_context_menu(self.ovr)   # 12-03 台账 #8：自定义参数框也挂右键菜单
         self.ovr_hint = ttk.Label(f_ovr, anchor="w", foreground="#666")
         self.ovr_hint.pack(fill="x", padx=6)
 
@@ -1366,10 +1471,15 @@ class App:
         self.cmd.configure(yscrollcommand=cmd_sb.set)
         self.cmd.pack(side="left", fill="both", expand=True)
         cmd_sb.pack(side="right", fill="y")
-        self.info = tk.Label(
-            cmdbox, anchor="w", justify="left", fg="#c77700",
-            font=(MONO, 10), wraplength=560, height=6)
-        self.info.pack(fill="x", padx=4, pady=(0, 4))
+        # 12-04 主人令：规划器提示框 固定 6 行 + 滚动条（内容超出可滚，不再撑高窗口）
+        self.info_txt = tk.Text(cmdbox, height=6, wrap="word", font=(MONO, 10),
+                                fg="#c77700", relief="flat", borderwidth=0,
+                                highlightthickness=0, state="disabled")
+        info_sb = ttk.Scrollbar(cmdbox, orient="vertical", command=self.info_txt.yview)
+        self.info_txt.configure(yscrollcommand=info_sb.set)
+        self.info_txt.pack(side="left", fill="both", expand=True, padx=(4, 0), pady=(0, 4))
+        info_sb.pack(side="right", fill="y", pady=(0, 4))
+        self.info = _InfoBox(self.info_txt)
         self.info.config(text="（选择左侧模型以查看推荐参数）")
         # 文生图（图片页）控件：初建后隐藏，切「图片」页时显示
         self._build_image_page(root, leftcol, right)
@@ -1408,11 +1518,15 @@ class App:
         cfg0 = _load_config()
         self.img_engine_var = tk.StringVar(value=cfg0.get("image_bin") or IMG_ENGINE_DEFAULT)
         ttk.Label(img_engbar, text="图引擎(sd-cli):", width=14, anchor="w").pack(side="left")
-        ttk.Entry(img_engbar, textvariable=self.img_engine_var).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self.img_engine_entry = ttk.Entry(img_engbar, textvariable=self.img_engine_var)
+        self.img_engine_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self._bind_context_menu(self.img_engine_entry)   # 12-04 主人令
         ttk.Button(img_engbar, text="…", width=3, command=self._browse_img_engine).pack(side="left", padx=(0, 6))
         self.img_reserve_var = tk.StringVar(value=cfg0.get("reserve_bin") or IMG_RESERVE_DEFAULT)
         ttk.Label(img_engbar, text="预留:", width=6, anchor="w").pack(side="left")
-        ttk.Entry(img_engbar, textvariable=self.img_reserve_var).pack(side="left", fill="x")
+        self.img_reserve_entry = ttk.Entry(img_engbar, textvariable=self.img_reserve_var)
+        self.img_reserve_entry.pack(side="left", fill="x")
+        self._bind_context_menu(self.img_reserve_entry)   # 12-04 主人令
         ttk.Button(img_engbar, text="应用", width=5, command=self._apply_img_engbar).pack(side="left", padx=(4, 0))
 
         # 图片页 ① 引擎行（文生图引擎 / 预留第二引擎；无端口/Host/模式）
@@ -1451,6 +1565,7 @@ class App:
             cb = ttk.Combobox(colA, textvariable=var, width=12)   # 自然宽小 → ①② grid 真等宽；sticky=we 撑满 50% 列
             cb.grid(row=i, column=1, sticky="we", padx=2)          # 撑满中间列
             self.iwidgets[key] = cb
+            self._bind_context_menu(cb)   # 12-04 主人令
             ttk.Button(colA, text="…", width=3,                          # 只留 3 个点，无「浏览」
                        command=lambda k=key: self._browse_img_param(k)).grid(row=i, column=2, sticky="e", padx=(2, 4))
         colB = ttk.LabelFrame(f_img_top, text=" ② 生成参数 ")
@@ -1477,6 +1592,7 @@ class App:
         dd = ttk.Combobox(colB, textvariable=self.lora_pick_var, values=[], width=16, state="readonly")
         dd.grid(row=_r + 1, column=0, columnspan=2, sticky="we", padx=2)
         dd.bind("<<ComboboxSelected>>", lambda _e: self._add_lora())
+        self._bind_context_menu(dd)   # 12-04 主人令
         self.lora_pick_dd = dd
         self.lora_chosen = {}             # name -> DoubleVar(权重 0.0–2.0)，仅已选
         self.lora_w_cache = {}           # 移除/换模型时缓存权重
@@ -1514,7 +1630,9 @@ class App:
         ctr = ttk.Frame(img_previewf); ctr.pack(side="top", fill="x", padx=4, pady=(2, 2))
         ttk.Label(ctr, text="输出目录").pack(side="left")
         self.img_out_var = tk.StringVar(value=self.img_out_dir)
-        ttk.Entry(ctr, textvariable=self.img_out_var).pack(side="left", fill="x", expand=True, padx=4)
+        self.img_out_entry = ttk.Entry(ctr, textvariable=self.img_out_var)
+        self.img_out_entry.pack(side="left", fill="x", expand=True, padx=4)
+        self._bind_context_menu(self.img_out_entry)   # 12-04 主人令
         ttk.Button(ctr, text="浏览…", command=self._browse_img_out).pack(side="left")
         self.img_last_lbl = ttk.Label(ctr, text="最近：（无）", anchor="w", foreground="#888")
         self.img_last_lbl.pack(side="left", padx=(6, 2))
@@ -1558,7 +1676,10 @@ class App:
             fr.pack_forget()
         # 左列模型库：图片页固定 5 行、不铺满（给预览区让位）；文字页 10 行铺满
         self.left.pack_forget()
-        self.tree.configure(height=5 if page == "image" else 10)
+        if page == "image":
+            self.tree.configure(height=5)
+        else:
+            self._fit_tree_height()
         if page == "image":
             self.left.pack(side="top", fill="x")
         else:
@@ -1643,7 +1764,6 @@ class App:
                                      "gb": float(gb), "layer": 0}
         if self._sort_col:
             self._sort_tree()
-        self._calibrate_tree_font()
 
     def _rebuild_lora_table(self, loras_dir):
         """按 loras 目录重建 ② 区 LoRA 定制：更新下拉可用 LoRA + 已选列表（各自权重滑杆 + 移除）。
@@ -2440,6 +2560,32 @@ class App:
         self.upg_btn.config(state="disabled")
         threading.Thread(target=self._upgrade_check_worker, daemon=True).start()
 
+    def _on_cleanup_click(self):
+        """「清理旧引擎」按钮（11-30 主人令）：vanilla/ik 各保留最新 2 个目录，其余轮转删除；
+        保护 config 指针所指目录与正在运行引擎所在目录。后台线程跑，结果走日志。"""
+        if self._cleanup_busy:
+            self._log("[清理] 清理进行中，请稍候")
+            return
+        self._cleanup_busy = True
+        self.cleanup_btn.config(state="disabled")
+        self._log("[清理] 扫描引擎目录（vanilla + ik）…")
+        def worker():
+            try:
+                running_bin = self._running_bin if (self.proc is not None and self.proc.poll() is None) else None
+                dropped = rotate_engine_dirs(keep=2, running_bin=running_bin)
+                for fam, p in dropped:
+                    self.q.put(f"[清理] 已删 {fam}: {p}")
+                if dropped:
+                    self.q.put(f"[清理] 完成：删除 {len(dropped)} 个旧引擎目录（vanilla/ik 各保留最新 2 个；config 指针与运行中引擎已保护）")
+                else:
+                    self.q.put("[清理] 无旧引擎目录可清理（各引擎已只留最新 2 个）")
+            except Exception as e:
+                self.q.put(f"[清理] 失败: {e}")
+            finally:
+                self._cleanup_busy = False
+                self.after(0, lambda: self.cleanup_btn.config(state="normal"))
+        threading.Thread(target=worker, daemon=True).start()
+
     def _upgrade_check_worker(self):
         """线程：查最新/稳定/本地 → 已最新则收尾，否则入队 __UPG_ASK__ 让主线程弹选择框。
         本线程不碰任何 widget，只经 self.q（pump 处理）。"""
@@ -2631,6 +2777,13 @@ class App:
             self._apply_prefill()
         self._refresh_recommend()
 
+    def _fit_tree_height(self):
+        # 12-04：文字页行数自适应——按当前模型数撑满（≥10，≤16），避免最底模型被
+        # 滚出框外无法选中；超 16 行封顶（滚轮可滚）。TreeList 每行高≈字行距×1.35。
+        n = len(self.tree.get_children(""))
+        if n:
+            self.tree.configure(height=max(10, min(n, 16)))
+
     def _fill_tree(self, models):
         if self.page != "text":
             return                       # 跨页竞态：非文字页时丢弃文字扫描回填（避免图片页被填成文字模型）
@@ -2660,7 +2813,7 @@ class App:
         # 沿用上一次排序状态
         if self._sort_col:
             self._sort_tree()
-        self._calibrate_tree_font()
+        self._fit_tree_height()   # 12-04：文字页行数按模型数自适应（原 _calibrate_tree_font 为缺失方法，死调用）
 
     def _on_win_configure(self, _e=None):
         """窗口 <Configure>（拉伸/移屏/DPI 上下文变化）→ 防抖 300ms 后全量重绘树，
@@ -2816,6 +2969,10 @@ class App:
                                 if full == v:
                                     self.pv[k].set(disp)
                                     break
+                        # spec_type：12-03 MTP 统一——旧版默认 off/default 迁移成 auto
+                        # （auto 只在 MTP 模型上自动开，其它模型行为不变；用户显式 off 保留）
+                        elif k == "spec_type" and str(v).strip() in ("off", "default"):
+                            self.pv[k].set("auto")
                         else:
                             self.pv[k].set(str(v))
                     except tk.TclError:
@@ -2841,8 +2998,11 @@ class App:
             self._restoring = False
 
     def _apply_prefill(self):
-        """无持久记录时：面板先回到全局默认，再叠加推荐引擎按本模型算出的
+        """无持久记录时：①② 区先回到全局默认，再叠加推荐引擎按本模型算出的
         “尽量装显存/最大 ctx”预填值（ngl/ctx/cache_type/fa 等，均可编辑）。
+        12-03 Mac 同步（注入策略）：
+        - ③ 区（ZONE3_KEYS 采样/思考）不复位、不叠加——用户采样设定跨模型保留
+        - ①② 区用户已显式改过的键（非全局默认）保留用户值，不被预填覆盖
         预填是确定性的，不写回 STATE_FILE（只有用户改动才持久化）。"""
         st = self.selected
         if not st:
@@ -2853,8 +3013,24 @@ class App:
             return
         self._restoring = True
         try:
-            # 1) 全部面板项先复位到全局默认，避免残留上一个模型的旧值
+            # 1) 记下用户显式值（③ 区不碰；①② 区非默认 = 用户改过 → 不复位、不覆盖）
+            user_explicit = {}
             for k in self.pv:
+                if k in ZONE3_KEYS:
+                    continue
+                d = self.param_defaults.get(k)
+                if d is None:
+                    continue
+                try:
+                    cur = str(self.pv[k].get()).strip()
+                except tk.TclError:
+                    cur = ""
+                if cur and cur != str(d).strip():
+                    user_explicit[k] = cur
+            # 2) ①② 区复位到全局默认（用户显式值保留，12-03 注入策略）
+            for k in self.pv:
+                if k in ZONE3_KEYS or k in user_explicit:
+                    continue
                 d = self.param_defaults.get(k)
                 if d is None:
                     continue
@@ -2862,8 +3038,10 @@ class App:
                     self.pv[k].set(str(d))
                 except tk.TclError:
                     pass
-            # 2) 叠加推荐引擎算出的按硬件最优值
+            # 3) 叠加推荐引擎算出的按硬件最优值（用户显式值 / ③ 区 跳过）
             for k, v in pre.items():
+                if k in ZONE3_KEYS or k in user_explicit:
+                    continue
                 if k in self.pv:
                     try:
                         self.pv[k].set(str(v))
@@ -2906,9 +3084,9 @@ class App:
             self._cmd_available = False
             self._refresh_btns()
             return
-        # 自动判 MTP 头：无内嵌头(mtp_layers=0)且未配独立 MTP draft 文件时，选 mtp 会无效/崩 → 降级 off
+        # 自动判 MTP 头：无内嵌头(mtp_layers=0)且未配独立 MTP draft 文件时，选 mtp/draft-mtp 会无效/崩 → 降级 off
         if not st.get("mtp_layers") and "spec_type" in self.pv:
-            if str(self.pv["spec_type"].get()).strip() == "mtp":
+            if str(self.pv["spec_type"].get()).strip() in ("mtp", "draft-mtp"):
                 _dm = str(self.pv["spec_draft_model"].get()).strip() if "spec_draft_model" in self.pv else ""
                 if _dm in ("", "default", "off", "auto", "不配置"):
                     self.pv["spec_type"].set("off")
@@ -2927,8 +3105,11 @@ class App:
             ncmoe = int(st["layers"])
         # K/V 拆分后取 K 侧为代表性量化（缺省时回退旧键 cache_type）
         kv = p.get("cache_type_k") or p.get("cache_type") or "q8_0"
+        # 12-03 k8v16：V 侧仍在全局默认（q8_0）时视为“未显式选 V”，规划器可建议 V=f16
+        _kv_v = p.get("cache_type_v") or "q8_0"
+        kv_v = None if _kv_v == str(self.param_defaults.get("cache_type_v", "q8_0")).strip() else _kv_v
         plan = recommend.recommend(st, hw, ctx=ctx,
-                                   kv_type=kv, ncmoe=ncmoe)
+                                   kv_type=kv, ncmoe=ncmoe, kv_type_v=kv_v)
 
         engine, binary, eng_notes = self._resolve_engine()
         eng_lines = list(eng_notes) if isinstance(eng_notes, (list, tuple)) else eng_notes.splitlines()
@@ -2953,6 +3134,8 @@ class App:
                                       override_args=override,
                                       clear_mode=clear_mode)
         # 计算被覆盖的冲突族用于提示
+        # 12-03 台账修正：只报“用户族 ∩ 规划器实发族”的交集（差异集报“按原样追加”）；
+        # 用户无 override / 无真实冲突时不误报（清空模式规划器无面板旗标 → 交集恒空）
         import shlex
         user_tokens = shlex.split(override or "")
         fams = set()
@@ -2961,7 +3144,13 @@ class App:
                 fam = recommend._flag_family(tok)
                 if fam:
                     fams.add(fam)
-        hit_names = sorted("或".join(sorted(f)) for f in fams)
+        base_cmd = recommend.build_command(st, hw, plan, binary,
+                                           port=port, host=host, extra=extra, params=p,
+                                           override_args="", clear_mode=clear_mode)
+        base_fams = {recommend._flag_family(t) for t in base_cmd if t.startswith("-")}
+        base_fams.discard(None)
+        hit_fams = (fams & base_fams) if fams else set()
+        hit_names = sorted("或".join(sorted(f)) for f in hit_fams)
 
         cmd_str = _shell_str(cmd) if IS_WIN else " ".join(cmd)
         self._last_cmd = cmd_str
@@ -2995,6 +3184,25 @@ class App:
             lines.append(plan["swa_note"])
         if plan.get("dynamic_moe_note"):
             lines.append(plan["dynamic_moe_note"])
+        # 12-03 台账：信息面板新增两行——KV/FA 耦合告警 + MTP 显存头闸决策行
+        _fa = str(p.get("flash_attn", "on"))
+        _kvfa = recommend.kv_fa_warning(kv, _kv_v or kv, _fa)
+        if _kvfa:
+            lines.append(_kvfa)
+        _spec_dec = plan.get("spec_decision")
+        if _spec_dec and _spec_dec.get("line"):
+            lines.append(_spec_dec["line"])
+        # MoE 推荐值（ubatch 分档 + 热专家缓存）：只展示，不注入（11-13 定规）
+        if plan.get("ubatch_reco") or plan.get("moe_cache_reco"):
+            _reco = []
+            if plan.get("ubatch_reco"):
+                _reco.append(f"ubatch={plan['ubatch_reco']}")
+            if plan.get("moe_cache_reco"):
+                _reco.append(f"moe-cache-mib ≤{plan['moe_cache_reco']}")
+            lines.append("建议: 复制进自定义参数框/面板 — " + "、".join(_reco))
+        # Plan-vs-Actual 快照：_reader 首次解析到 server 实载行时对比一次（12-03 台账 #3）
+        self._last_plan_actual = {"n_gpu_layers": plan.get("n_gpu_layers"), "ctx": ctx}
+        self._last_spec_dec = plan.get("spec_decision")
         cpu_moe_on = str(p.get("cpu_moe", "off")).strip() == "on"
         hints = [h for h in (plan.get("hints") or []) if h]
         if cpu_moe_on:  # --cpu-moe 全专家已上 CPU，OOM 提示不再适用
@@ -3019,8 +3227,11 @@ class App:
             if str(p.get("cpu_moe", "off")).strip() == "on":
                 n += "；且 --cpu-moe（专家全上 CPU）与 --dynamic-moe 语义冲突，建议 cpu-moe 选 off"
             lines.append("注: " + n)
-        # 过滤：不显示 "⚠"/"警告"/"清空模式" 开头的行（已进主日志）
-        filtered = [ln for ln in lines if not ln.startswith(("⚠", "警告", "清空模式"))]
+        # 过滤：不显示 "⚠"/"警告"/"清空模式" 开头的行（已进主日志）；
+        # 例外：12-03 MTP 强制告警行（"⚠ MTP:"）日志区不重打 → 信息面板原样显示
+        filtered = [ln for ln in lines
+                    if not ln.startswith(("⚠", "警告", "清空模式"))
+                    or ln.startswith("⚠ MTP:")]
         oom_on = bool(plan.get("oom_risk")) and not cpu_moe_on
         self.info.config(text="\n".join(filtered) or "（选择左侧模型以查看推荐参数）",
                          fg="#c62828" if oom_on else "#c77700")
@@ -3311,6 +3522,46 @@ class App:
         # （去外层引号、引号内反斜杠保留）——Popen 拿不带引号的原始 token
         self._spawn(shlex.split(cmd_str))
 
+    def _set_running_model_label(self, cmd_list):
+        """日志标题右侧：当前运行/加载引擎实际加载的模型（-m 参数，文件名去 .gguf）。
+        空列表 = 进程退出后清空。只反映真实引擎状态（_spawn 时写），与树选中/鼠标无关。"""
+        lbl = getattr(self, "running_model_lbl", None)
+        if lbl is None:
+            return
+        name = ""
+        toks = [str(x) for x in (cmd_list or [])]
+        for i, t in enumerate(toks):
+            if t == "-m" and i + 1 < len(toks):
+                name = os.path.basename(toks[i + 1])
+                break
+        if name.lower().endswith(".gguf"):
+            name = name[:-5]
+        lbl.config(text=name)
+
+    def _bind_context_menu(self, w):
+        """12-03 台账 #8：输入控件右键（Button-3）菜单——复制/剪切/粘贴/全选。
+        适用于文本输入类控件（Combobox/Entry/Spinbox/Text）；OptionMenu 保留原生下拉
+        （右键也会弹原生菜单，不重复挂）。事件生成法触发 Ctrl 组合，兼容选中态。"""
+        if getattr(w, "_ctx_menu_built", False):
+            return
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label="复制", command=lambda: w.event_generate("<Control-c>"))
+        menu.add_command(label="剪切", command=lambda: w.event_generate("<Control-x>"))
+        menu.add_command(label="粘贴", command=lambda: w.event_generate("<Control-v>"))
+        menu.add_separator()
+        menu.add_command(label="全选", command=lambda: w.event_generate("<Control-a>"))
+
+        def _show(e):
+            try:
+                menu.tk_popup(e.x_root, e.y_root)
+            finally:
+                try:
+                    menu.grab_release()
+                except tk.TclError:
+                    pass
+        w.bind("<Button-3>", _show)
+        w._ctx_menu_built = True
+
     def _spawn(self, cmd):
         # 兼容：cmd 可以是 list（推荐路径）或字符串（__RETRY__ 旧路径）
         if isinstance(cmd, str):
@@ -3325,6 +3576,25 @@ class App:
         self._dynamic_moe_used = "--dynamic-moe on" in " ".join(cmd_list)
         self._user_stopped = False        # 新进程：非零退出先按崩溃告警，除非随后用户停止
         self._log(f"启动: {cmd_str}")
+        # 12-03 台账：调试探针——最终命令写 LOCALAPPDATA\LlamaShell\debug_last_cmd.txt
+        # （Mac 侧为 ~/.llama-shell-debug/last_cmd.txt；排障时直接看落盘命令）
+        try:
+            _dbgdir = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "LlamaShell")
+            os.makedirs(_dbgdir, exist_ok=True)
+            with open(os.path.join(_dbgdir, "debug_last_cmd.txt"), "w", encoding="utf-8") as _f:
+                _f.write(cmd_str + "\n")
+        except Exception:
+            pass
+        # 12-03 MTP 统一：MTP 决策日志行（✓ 启用 / ℹ 未启用+原因 / ⚠ 异常），去重——
+        # 同一决策不重打，决策变化才打（如换模型 8G→16G 头闸翻转）
+        _dec = getattr(self, "_last_spec_dec", None)
+        if _dec and _dec.get("line") and _dec["line"] != getattr(self, "_last_mtp_log", None):
+            self._log(_dec["line"])
+            self._last_mtp_log = _dec["line"]
+        # Plan-vs-Actual 累积器（_reader 线程独占写）：每次启动重置
+        self._actual_done = False
+        self._actuals_acc = {}
+        self._last_plan_actual = getattr(self, "_last_plan_actual", None) or {}
         # 11-13 自愈：bind 前清掉占用端口的残留进程（上次会话孤儿/停不掉的 35B），
         # 否则新 server 加载即失败。kill_port 只命中该端口的监听者（Windows=netstat/taskkill）。
         try:
@@ -3370,6 +3640,7 @@ class App:
         # 关键：_ready 必须等 HEALTH ok 才置位（_on_health），这里只能回灰，
         # 绝不能直接置 ready——否则点击瞬间按钮就会变绿（"一按就绿"的根因）
         self._ready = False
+        self._set_running_model_label(cmd_list)   # 日志标题右侧：正在加载/使用中的模型
         self._reader_stop = False
         self._health_stop = False
         self._refresh_btns()          # 画灰（● 正在加载）；绿色由 _on_health 点亮
@@ -3390,6 +3661,19 @@ class App:
             if stripped in recent:
                 continue
             recent.append(stripped)
+            # 12-03 台账 #3：Plan-vs-Actual——累积 server 实载值（offloaded N/M、n_ctx_seq），
+            # 两样齐后与规划快照对比一次（ℹ actual vs plan；只打一行，_actual_done 去重）
+            if not getattr(self, "_actual_done", True):
+                _act = recommend.parse_server_actuals(stripped)
+                if _act:
+                    self._actuals_acc.update(_act)
+                    _have_off = ("off_n" in self._actuals_acc or "off_pct" in self._actuals_acc)
+                    if _have_off and "ctx_seq" in self._actuals_acc:
+                        self._actual_done = True
+                        _diff = recommend.plan_actual_diff(
+                            getattr(self, "_last_plan_actual", None) or {}, self._actuals_acc)
+                        if _diff:
+                            self.q.put("OUT:\n[GUI] ℹ actual vs plan: " + _diff + "\n")
             self.q.put("OUT:" + line)
             # 自动回退：tosh 规划器拒载（VRAM/coverage）→ 用 dynamic-moe off 重跑一次
             if ("TOSH_AUTO found no configuration that fits" in line
@@ -3668,6 +3952,7 @@ class App:
                         self._ready = False        # 进程退出 → 不再 ready，运行钮恢复灰色
                         self._set_run_ui(False)
                         self._refresh_btns()
+                        self._set_running_model_label([])   # 进程已退 → 清空在用模型显示
                         if rc in ("0", ""):
                             self.status.config(text="已退出", foreground="#666")
                             self._log("进程已退出 rc=0（正常）")

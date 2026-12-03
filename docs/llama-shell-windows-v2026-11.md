@@ -34,7 +34,7 @@
 ## 3. 出货门禁（必须全过再打包）
 
 ```
-venv python src\test_regression.py     # 44 项全 PASS
+venv python src\test_regression.py     # 71 项全 PASS（条数随功能增长，勿钉死）
 venv python src\_e2e_text.py           # GUI 驱动真实 ik 引擎对话+干净停止（11.9 t/s）
 venv python src\_e2e_img.py            # GUI 驱动 LocModel sd-cli 真实出图（z-image-turbo）
 关闭正在运行的 llama-shell（或 taskkill /F /IM llama-shell.exe，锁 _internal\*.dll）
@@ -140,3 +140,29 @@ venv python src\rebuild_shell.py       # 备份 dist 用户 json → pyinstaller
 ② **根治（`7cae8f0`）**：Windows 冻结构建用户数据 → **`%LOCALAPPDATA%\LlamaShell\`**（`llama-shell-config.json` / `gui_state.json` / `gui_presets.json`）；新 exe 首启把 exe 目录旧 json **一次性迁移**（`shutil.move`，新目录已存在则不动）；dev（`python gui.py`）与 macOS 保持原「随 exe 目录」布局。
 ③ **清理安全**：清旧引擎目录（`D:\llama-vulkan-x64-b*`、`D:\ik-win\bin-*`）与重建 dist 应用目录都**碰不到**用户数据；唯一要维护的是 config 里 `vanilla_bin`/`ik_bin` 引擎路径键（引擎目录被删后应用只提示缺失，不崩）。
 ④ **双保险**：`src\rebuild_shell.py`（备份 dist 用户 json → PyInstaller onedir → 恢复 → md5 校验，打印 `REBUILD_OK` 才算完）；裸跑 PyInstaller 前仍建议先过它。
+⑤ **轮转清理内置（11-30 主人令：不必手动删）**：engbar 新增「清理旧引擎」按钮（`_on_cleanup_click` → `rotate_engine_dirs`，后台线程 + 日志）：vanilla（`D:\llama-vulkan-x64-bNNNN`）与 ik（`D:\ik-win\bin*`，按目录 mtime 排序）**各保留最新 2 个目录**，其余删除；**保护 config 指针所指目录与正在运行引擎所在目录**（`_running_bin`）。升级流安装新版后的自动轮转（§5 `rotate_win_vulkan_builds`）行为不变。回归 #45 hermetic 覆盖（monkeypatch 枚举 + 拦截 rmtree，不碰真目录）。
+
+## 14. 规划器同步 + GUI 改进（12-01 / 12-03 / 12-04）
+
+### 12-01 主人令：日志标题右侧「在用模型」
+- 日志 LabelFrame 改 `labelwidget` 自管头行：左「日志」+ 右 MONO 11 灰 `#8a97a8` 显示**当前运行/加载引擎 `-m` 实际加载的模型**（basename 去 `.gguf`）。`_spawn` 成功 Popen 后写入、`PROC_EXIT` 当前进程退出时清空；与树选中/鼠标悬停无关（图片页同槽换预览区）。回归 #19。
+
+### 12-03 Mac 规划器台账（私库 agent-vault `progress/planner-gui-improvements` + `llama-shell-mtp-unify`）
+- `recommend.py`：
+  - **MTP 头闸**（`mtp_headroom`）：`used = vram_need + draft_gb + kv_gb×0.1`，headroom≥0.2G（GPU）放行；ik/CPU 恒放行（无显存上限）；`draft_gb = file_gb/layers × mtp_layers × 0.6`（Bonsai 实测量级启发式）。
+  - **KV/FA 耦合告警**（`kv_fa_warning`）：K/V 量化与 flash-attn 组合提示。
+  - **Plan-vs-Actual**（`parse_server_actuals` + `plan_actual_diff`）：server 首行 `offloaded N/M tensors` / `n_ctx_seq = N` 与规划快照对比一次，差异落一行日志（如「245/260、KV 被砍 32768」）。
+  - **k8v16 K/V 非对称**：无 OOM 且 ideal/good → 荐 V=f16（`kv_v_reco`）；OOM → q8_0/q8_0。
+  - **MoE ubatch 分档**（`pick_ub`）：oom→512 / ≥40B→1024 / 其余→2048；热专家缓存建议（`moe_cache_reco`）——**只展示不注入**（11-13 定规：`--n-cpu-moe` 永不自动注入，主人经自定义框手动加，oom_risk 红字提示）。
+  - **prefill 策略**：不再自动注入 `cpu_moe`/`moe_cache_mib`；③ 区（`ZONE3_KEYS` 12 键）预填不复位、不覆盖用户显式值。
+- **MTP 统一**：`spec_type` 面板默认 off→**auto**（旧状态 off/default 恢复时迁移 auto）；`auto` 永不进命令行（`resolve_spec` 解析 + FLAG_MAP 守卫）；设备预设 n-max GPU=6 / CPU=3。
+- 量化字节因子：PQ2_0(dt141) 0.27 / PTQ1_0(dt143) 0.22（Bonsai 实测）。
+- GUI：信息面板新增 4 类行（KV/FA 告警、MTP 决策、MoE 建议、Plan-vs-Actual）+ 输入控件右键菜单（12-03 #8，覆盖 Combobox/自定义框）。
+
+### 12-04 主人令 ×3
+1. **模型库最底行无法选中** → 根因：11 个模型 > 10 行框、无滚轮、滚动余量仅 22px → 最后一行不可触达。修法：① `_fit_tree_height` 文字页行数按模型数自适应（≥10，≤16 封顶，超框滚轮可滚）；② 模型库滚轮滚动（悬停 `bind_all`，离开解绑，不影响其它区域）；③ 顺手清掉 `_calibrate_tree_font` 死调用（方法从未存在，fill 尾行 AttributeError 被队列吞，两处）。
+2. **所有输入框右键菜单** → 引擎条（vanilla/ik/tosh）/模型库目录/预设/图片页（图引擎/预留/输出目录/LoRA 选择/参数目录框）全部挂 `_bind_context_menu`（复制/剪切/粘贴/全选）；`Text` 类（cmd/日志/提示框）走原生右键。
+3. **规划器提示框加滚动条** → 右下角 `self.info` Label→Text（固定 6 行）+ 竖向滚动条；`_InfoBox` shim 保持全部既有 `.config(text=/fg=)` 调用点不变；内容超出滚动、不再撑高窗口。
+
+### 门禁
+回归 46→64（12-03 块：MTP/头闸/KV-FA/PVA/k8v16/ubatch/prefill/右键/迁移）→ **71**（12-04 块：右键全覆盖、提示框 Text+滚动条、shim 生效、行数自适应 11/封顶 16、滚轮绑定+悬停门）。`_e2e_text`（ik 真实对话）+ `_e2e_img`（LocModel 真出图）随每轮重建全绿。
