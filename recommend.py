@@ -645,6 +645,12 @@ def resolve_spec(st: dict, hw: Hardware, plan: dict, p: dict, binary: str) -> di
                 return {"value": "off", "nmax_preset": None, "headroom": head,
                         "downgraded": True, "forced": False,
                         "line": f"ℹ MTP: auto→off（显存头余 {head['headroom_gb']:+.1f}g 不足，draft ~{head['draft_gb']:.1f}g）"}
+            # 12-04 A/B 回喂（Qwen4-35B-A3B/6800XT 实测）：headroom 宽裕但 MoE 专家在
+            # CPU → MTP 起草链同样 CPU-bound（n-max 3 ≈无收益 / n-max 6 -27%）→ off
+            if st.get("is_moe") and plan.get("cpu_experts_gb", 0) > 0:
+                return {"value": "off", "nmax_preset": None, "headroom": head,
+                        "downgraded": True, "forced": False,
+                        "line": "ℹ MTP: auto→off（MoE 专家在 CPU，起草链 CPU-bound：实测 n-max 3≈无收益 / 6 -27%，12-04 A/B）"}
         preset = "mtp" if (ik and concept in ("mtp", "auto")) else ("draft-mtp" if not ik or concept == "draft-mtp" else "mtp")
         if ik:
             nm = nmax_user if nmax_user not in ("", "default", "不配置") else "3"
@@ -661,6 +667,9 @@ def resolve_spec(st: dict, hw: Hardware, plan: dict, p: dict, binary: str) -> di
             line = f"✓ MTP: {value}" + (f"（n-max {nmax_preset}）" if nmax_preset else "") + f"（{head['note']}）"
         else:
             line = f"✓ MTP: {value}" + (f"（n-max {nmax_preset}，头余 {head['headroom_gb']:+.1f}g）" if nmax_preset else f"（头余 {head['headroom_gb']:+.1f}g）")
+        # 12-04 A/B 回喂：显式 MTP + MoE 专家在 CPU → 起草链 CPU-bound，实测负收益告警
+        if value == "draft-mtp" and st.get("is_moe") and plan.get("cpu_experts_gb", 0) > 0:
+            line += "；⚠ 专家在 CPU→起草链 CPU-bound，实测 n6 -27%/n3≈无收益（12-04 A/B），建议 off 或 n-max 3"
         return {"value": value, "nmax_preset": nmax_preset, "headroom": head,
                 "downgraded": False, "forced": forced, "line": line}
     # ngram-* / 其它具体值：透传；显式 off 无 MTP 行（用户选择不解释）
@@ -764,12 +773,15 @@ def estimate(st: dict, ctx: int, kv_type: str, hw: Hardware,
             warns.append(f"{ncmoe} 层专家在 CPU：prefill 收益低于成本，pp 会明显变慢")
         hints = []
         free_gb = vram_budget - vram_need_now
-        if ncmoe > 0 and free_gb >= 0.5:
+        if ncmoe > 0 and free_gb > 0.05:
+            _cache_mib = max(256, int(free_gb * 1024))
+            _hit = int(min(100, _cache_mib * 1024 * 1024 / max(c_exp * GiB, 1) * 100))
             hints.append(
                 f"experts 在 CPU 且 VRAM 余 ~{free_gb:.1f}g：vanilla 可加 "
-                f"--moe-cache-mib ≤{max(256, int(free_gb * 1024))}（热专家上 GPU，提速但吃显存）")
+                f"--moe-cache-mib ≤{_cache_mib}（热专家上 GPU，提速但吃显存；命中率 ~{_hit}%——"
+                f"12-04 实测 35B-A3B/256 专家 4/8G 缓存 prefill 降 3-4 倍，低命中率慎用）")
         elif ncmoe > 0:
-            hints.append("VRAM 已满，勿再加 --moe-cache-mib（会挤爆 8G）")
+            hints.append("VRAM 已满（余 <0.05g），勿再加 --moe-cache-mib（会挤爆 8G）")
         # 11-13 定规：不再自动注入 --n-cpu-moe；全专家上显存的 OOM 风险降级为提示
         # （GUI info 红字），用户需要时把建议值复制进自定义参数框
         full_gpu_gb = overhead_gb + g_exp + c_exp

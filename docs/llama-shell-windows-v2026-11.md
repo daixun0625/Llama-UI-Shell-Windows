@@ -166,3 +166,16 @@ venv python src\rebuild_shell.py       # 备份 dist 用户 json → pyinstaller
 
 ### 门禁
 回归 46→64（12-03 块：MTP/头闸/KV-FA/PVA/k8v16/ubatch/prefill/右键/迁移）→ **71**（12-04 块：右键全覆盖、提示框 Text+滚动条、shim 生效、行数自适应 11/封顶 16、滚轮绑定+悬停门）。`_e2e_text`（ik 真实对话）+ `_e2e_img`（LocModel 真出图）随每轮重建全绿。
+
+## 15. Qwen4-35B-A3B MTP A/B + 规划器 3 处回喂（12-04）
+
+### 15.1 MTP 实测结论（b12974 vanilla Vulkan，6800XT 16G，131072 ctx，Qwen4-35B-A3B-Q4_K_M 33.5G）
+- **MTP 不必要（off）**：off 21.1-21.2 t/s；n-max 6（起草 CPU）15.3（**-27%**）；n-max 3 ≈20.5（噪声）；n3+MTP 头上 GPU 22.3/20.6（+1.4% 无感）。机理：16G 装不下 33.5G → 专家全 CPU（--cpu-moe）→ MTP 起草链同 CPU-bound。
+- **最佳参数（单变量 A/B 实测）**：`-ngl 999 --cpu-moe -t 8 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 2048`（spec off，不加 moe-cache-mib）→ gen 22.5-23；prefill 264.6@2k / 201.3@39.2k（默认 f16+ub512：136.8 / 152.3）；moe-cache 4/8G 全损（prefill 8.8 / 6.7，命中率低抖动）；fa off 虽 +2% 但 Vulkan pinned OOM 不可用。
+- 基准脚本 `src\_bench_q4.py`（CP1 MTP 矩阵 + CP2 单变量 + F5 32k prefill 走 llama-server HTTP，绕 WinError 206 命令行长度限制），结果 `hermes cache/scratch/bench_q4_results.jsonl`。
+- 环境修正：`%LOCALAPPDATA%\LlamaShell\llama-shell-config.json` 旧缓存 `vram_override_gb: 8`（6600XT 时代）→ 16（备份 `.bak-1204`）。
+
+### 15.2 规划器 3 处回喂（recommend.py，回归 71→74）
+1. **MTP auto + MoE 专家在 CPU → off**（插在 headroom 头闸之后）：headroom 宽裕但 `plan.cpu_experts_gb>0` 时，起草链 CPU-bound（实测 n3≈无收益 / n6 -27%）→ auto 降 off；headroom 不足仍优先报头闸原因（顺序敏感，回归 22a 用 headroom 宽裕夹具）。
+2. **显式 MTP + MoE-CPU → 追加告警行**：「专家在 CPU→起草链 CPU-bound，实测 n6 -27%/n3≈无收益（12-04 A/B），建议 off 或 n-max 3」（回归 22b）。
+3. **moe-cache-mib 提示带命中率**：`命中率 ~N%` + 「12-04 实测 35B-A3B/256 专家 4/8G 缓存 prefill 降 3-4 倍，低命中率慎用」。顺修：「有余量」门槛 `free ≥ 0.5` → `> 0.05`——moe_split 的 while 循环把 free 压进 [0, step)（step=专家GB/层数），旧门槛几乎永不触发，而「小余量 + 低命中率」恰是最需要警示的场景（回归 22c 夹具 30B/expert24G@16G，free≈0.35）。

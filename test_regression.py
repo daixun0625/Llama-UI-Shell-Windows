@@ -536,6 +536,28 @@ _wl_unbound = not app.root.tk.call("bind", "all", "<MouseWheel>")
 check("滚轮悬停门（Enter 绑 / Leave 解绑）", _wl_bound and _wl_unbound,
       f"bound={_wl_bound} unbound={_wl_unbound}")
 
+# ===== 22) 12-04 A/B 回喂（Qwen4-35B-A3B/6800XT 实测 → 规划器 3 处增强）=====
+# 22a) MTP auto + MoE 专家在 CPU（headroom 宽裕）→ off（起草链 CPU-bound，实测 n3≈无收益/n6 -27%）
+_pl_moeok = {"mode": "moe_split", "vram_budget_gb": 16.0, "vram_need_gb": 6.0,
+             "kv_gb": 1.0, "cpu_experts_gb": 5.0, "gpu_experts_gb": 0.0}
+_r_moe_auto = _rec.resolve_spec(_st_mtp, _hw16, _pl_moeok, {"spec_type": "auto"}, "llama-server.exe")
+check("MTP auto + MoE-CPU → off（CPU-bound 起草链）",
+      _r_moe_auto["value"] == "off" and "CPU-bound" in _r_moe_auto["line"],
+      f"val={_r_moe_auto['value']} line={_r_moe_auto['line'][:60]}")
+# 22b) 显式 draft-mtp + MoE-CPU → 保留但追加实测告警行
+_r_moe_exp = _rec.resolve_spec(_st_mtp, _hw, _pl8, {"spec_type": "draft-mtp"}, "llama-server.exe")
+check("MTP 显式 + MoE-CPU → 追加 -27% 告警",
+      _r_moe_exp["value"] == "draft-mtp" and "-27%" in _r_moe_exp["line"],
+      _r_moe_exp["line"][:100])
+# 22c) moe-cache 命中率提示（moe_split 且 VRAM 有少量余量：free > 0.05g）
+_st3 = dict(_st); _st3.update({"name": "m3", "total_b": 25, "active_b": 3.5, "layers": 30,
+                               "file_gb": 26.0, "expert_gb": 24.0, "mtp_layers": 0})
+_pl_c = _rec.recommend(_st3, _hw16, ctx=32768, kv_type="q8_0")
+_hit_txt = " | ".join(_pl_c.get("hints") or [])
+check("moe-cache 命中率提示在 hint",
+      _pl_c.get("cpu_experts_gb", 0) > 0 and "命中率" in _hit_txt and "moe-cache-mib" in _hit_txt,
+      f"cpu_exp={_pl_c.get('cpu_experts_gb')} hints={_hit_txt[:140]}")
+
 ROOT.destroy()
 print()
 if FAILS:
