@@ -781,7 +781,7 @@ def estimate(st: dict, ctx: int, kv_type: str, hw: Hardware,
                 f"--moe-cache-mib ≤{_cache_mib}（热专家上 GPU，提速但吃显存；命中率 ~{_hit}%——"
                 f"12-04 实测 35B-A3B/256 专家 4/8G 缓存 prefill 降 3-4 倍，低命中率慎用）")
         elif ncmoe > 0:
-            hints.append("VRAM 已满（余 <0.05g），勿再加 --moe-cache-mib（会挤爆 8G）")
+            hints.append(f"VRAM 已满（余 <0.05g），勿再加 --moe-cache-mib（会挤爆 ~{vram_budget:.0f}G）")
         # 11-13 定规：不再自动注入 --n-cpu-moe；全专家上显存的 OOM 风险降级为提示
         # （GUI info 红字），用户需要时把建议值复制进自定义参数框
         full_gpu_gb = overhead_gb + g_exp + c_exp
