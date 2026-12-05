@@ -7,7 +7,7 @@ phase2 = 参数探求（kv 类型 / fa / threads / ubatch / moe-cache）。
 """
 import json, os, re, subprocess, sys, time
 
-BIN = r"D:\llama-vulkan-x64-b12974\llama-cli.exe"
+BIN = r"D:\llama-vulkan-x64-b13005\llama-cli.exe"
 MODEL = r"D:\models\Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
 MTP = r"D:\models\mtp-Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
 PROMPT_SHORT = "写一篇关于深海的神话故事，"
