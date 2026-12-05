@@ -569,7 +569,8 @@ def kv_fa_warning(kv_type: str, kv_type_v: str, fa: str) -> str:
 
 def parse_server_actuals(text: str) -> dict:
     """从 server 日志行解析实际加载值（12-03 台账 #3）：
-    offloaded N/M tensors、offloaded P%、n_ctx_seq=N。未命中返回空 dict。"""
+    offloaded N/M tensors、offloaded P%、n_ctx_seq=N（b13005+ 改为 n_ctx_slot=N，
+    且 offload 行在新版默认日志里不再打印 → 未命中返回空 dict，PVA 退化为只比 ctx）。"""
     out: dict = {}
     m = re.search(r"offloaded\s+(\d+)\s*/\s*(\d+)\s*tensor", text)
     if m:
@@ -578,7 +579,7 @@ def parse_server_actuals(text: str) -> dict:
         m = re.search(r"offloaded\s+(\d+)%", text)
         if m:
             out["off_pct"] = int(m.group(1))
-    m = re.search(r"n_ctx_seq\s*=\s*(\d+)", text)
+    m = re.search(r"n_ctx_(?:seq|slot)\s*=\s*(\d+)", text)
     if m:
         out["ctx_seq"] = int(m.group(1))
     return out

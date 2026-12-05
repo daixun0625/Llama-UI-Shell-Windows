@@ -451,6 +451,12 @@ check("Plan-vs-Actual diff 命中（offload 缺层 + ctx 被砍）",
 check("Plan-vs-Actual 无差异 → 空",
       _rec.plan_actual_diff({"n_gpu_layers": -1, "ctx": 32768},
                             _rec.parse_server_actuals("offloaded 260/260 tensors to GPU")) == "")
+# 20c-1) b13005+ 新日志格式：offload 行不再打印，ctx 行改 n_ctx_slot
+_act3 = _rec.parse_server_actuals("load_model: initializing, n_slots = 4, n_ctx_slot = 8192, kv_unified = 'true'")
+check("PVA b13005 n_ctx_slot 格式（ctx 仍可解析、offload 缺省）",
+      _act3.get("ctx_seq") == 8192 and "off_n" not in _act3, str(_act3))
+check("PVA b13005 ctx 被砍 diff",
+      "KV 被砍" in _rec.plan_actual_diff({"ctx": 65536}, _act3))
 
 # 20d) ubatch 分档（oom→512；40B+ →1024；其余→2048）
 check("ubatch 分档（oom 512 / 40T 1024 / 35B 2048）",
