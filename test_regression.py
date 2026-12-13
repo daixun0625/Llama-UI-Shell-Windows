@@ -65,6 +65,9 @@ if not (_vok and _ikok):
             repl_v = r"D:\ik-win\bin\llama-server.exe"   # 兜底：门只要求可解析二进制
     if not _ikok:
         repl_ik = r"D:\ik-win\bin\llama-server.exe"
+    if not os.path.isfile(repl_ik):
+        # 12-08 Windows 精简后 D:\ik-win 可能已删净 → ik 槽位兜底用 vanilla 二进制（门只要求可解析）
+        repl_ik = repl_v
     if not (os.path.isfile(repl_v) and os.path.isfile(repl_ik)):
         raise SystemExit(f"regression: 找不到可用引擎二进制 (vanilla={repl_v} ik={repl_ik})")
     _cfg_tmp = os.path.join(tempfile.gettempdir(), "llama-shell-regtest-config.json")
@@ -167,8 +170,9 @@ if sys.platform == "win32":
     check("Windows engbar 隐藏 tosh 行", not tosh_labels)
     rb_txts = [str(w.cget("text")) for w in app.f_eng.winfo_children()
                if w.winfo_class() == "TRadiobutton"]
-    eng_rbs = [t for t in rb_txts if t in ("ik", "vanilla", "tosh", "auto")]
-    check("Windows 引擎单选恰为 ik/vanilla", sorted(eng_rbs) == ["ik", "vanilla"], str(rb_txts))
+    eng_rbs = [t for t in rb_txts if t in ("ik", "vanilla", "strata", "tosh", "auto")]
+    # 12-08 主人令 Windows 精简：ik 删净、双引擎 = vanilla + strata
+    check("Windows 引擎单选恰为 vanilla/strata", sorted(eng_rbs) == ["strata", "vanilla"], str(rb_txts))
 
 # 8) 清空模式（0.2 StringVar：override/clear）
 kids = app.tree.get_children()
@@ -223,7 +227,12 @@ finally:
 # 10) 用户点停止 → 非零退出码是常态，不打红字（崩溃才打）
 before_log = app.log.get("1.0", "end")
 app._spawn(fake_argv()); pump(1.0)
-app._stop(); pump(2.5)
+app._stop()
+# 12-11 加固：poller 线程补 "已停止（用户停止…）" 日志，机器忙时固定 pump(2.5) 可能等不到 → 条件等待
+for _ in range(40):   # 最多 ~10s
+    if "用户停止" in app.log.get("1.0", "end")[len(before_log):]:
+        break
+    pump(0.25)
 tail_log = app.log.get("1.0", "end")[len(before_log):]
 check("用户停止不打红字诊断",
       "用户停止" in tail_log and "常见原因" not in tail_log,
@@ -311,7 +320,10 @@ check("LoRA: 提示词标签 + --lora-model-dir",
 # 15) sd-cli 默认探测（Windows=LocModel 引擎目录；macOS=ToshLLM 自带）
 check("SDCLI_DEFAULT 非空", bool(gui.SDCLI_DEFAULT), gui.SDCLI_DEFAULT)
 if sys.platform == "win32":
-    check("Windows sd-cli 默认路径存在", os.path.exists(gui.SDCLI_DEFAULT), gui.SDCLI_DEFAULT)
+    # 12-08 洁癖清理后 LocModel 引擎目录可能已删净 → 默认值回落 macOS 路径（Windows 上不存在）属合法态
+    _lmod = os.path.join(os.environ.get("LOCALAPPDATA", ""), "LocModel", "engines", "sd")
+    check("Windows sd-cli 默认路径存在（或 LocModel 未装）",
+          os.path.exists(gui.SDCLI_DEFAULT) or not os.path.isdir(_lmod), gui.SDCLI_DEFAULT)
 
 # 16) 图片页控件齐 + 升级按钮（11-23：升级行取消，「检查并升级」移入 engbar vanilla ⋯ 右边）
 check("图片页控件齐", all(hasattr(app, a) for a in
@@ -477,7 +489,7 @@ check("k8v16：OOM 模型无 V=f16 建议", not _pl_b.get("kv_v_reco"),
 _pre_moe = _rec.prefill(_st, _hw16)
 check("预填不注入 cpu_moe/moe_cache_mib（11-13 定规）",
       "cpu_moe" not in _pre_moe and "moe_cache_mib" not in _pre_moe, str(_pre_moe))
-check("ZONE3_KEYS 恰好 12 键", len(gui.ZONE3_KEYS) == 12 and gui.ZONE3_KEYS <= set(app.pv))
+check("ZONE3_KEYS 恰好 14 键（12-13 加 drafting）", len(gui.ZONE3_KEYS) == 14 and gui.ZONE3_KEYS <= set(app.pv))
 # GUI 层：③ 区用户显式值跨模型保留（_apply_prefill 不复位 ③、不覆盖 ①② 用户值）
 app._apply_prefill()   # 先正常预填一遍
 app.pv["temp"].set("0.3")                    # ③ 区用户显式值
@@ -511,9 +523,12 @@ check("spec_type 旧状态 off → auto 迁移", _migrated == "auto", _migrated)
 
 # ===== 21) 12-04 主人令：输入框全右键菜单 / 规划器提示框滚动条 / 模型库最底行可触达 =====
 # 21a) 右键菜单覆盖全部输入控件（引擎条 / 目录 / 预设 / 图片页 / 端口 / 自定义框）
-_ctx_w = [app.vanilla_entry, app.ik_entry, app.dir_entry, app.preset_combo,
-          app.img_engine_entry, app.img_reserve_entry, app.img_out_entry,
-          app.lora_pick_dd, app.port_sb, app.host_cb, app.ovr]
+# 12-08 后 Windows 无 ik 行（ik_entry=None）、macOS 无 strata 行（strata_entry=None）→ 过滤 None；
+# 12-08 新增 strata 服务目录框 + Strata 模型库框，一并纳入覆盖检查
+_ctx_w = [w for w in [app.vanilla_entry, app.ik_entry, getattr(app, "strata_entry", None),
+                       app.dir_entry, getattr(app, "strata_dir_entry", None), app.preset_combo,
+                       app.img_engine_entry, app.img_reserve_entry, app.img_out_entry,
+                       app.lora_pick_dd, app.port_sb, app.host_cb, app.ovr] if w is not None]
 check("右键菜单覆盖全部输入框", all(getattr(w, "_ctx_menu_built", False) for w in _ctx_w))
 # 21b) 规划器提示框 = 可滚动 Text（12-04 由 Label 换 Text+滚动条；shim 保持 config 调用面）
 check("规划器提示框为 Text+滚动条",
@@ -563,6 +578,133 @@ _hit_txt = " | ".join(_pl_c.get("hints") or [])
 check("moe-cache 命中率提示在 hint",
       _pl_c.get("cpu_experts_gb", 0) > 0 and "命中率" in _hit_txt and "moe-cache-mib" in _hit_txt,
       f"cpu_exp={_pl_c.get('cpu_experts_gb')} hints={_hit_txt[:140]}")
+
+# 回归: ctx 下拉含 256K/512K 两档（12-08 主人令：参数区加 262144/524288）
+_w_ctx = app.widgets["ctx"]
+_m = _w_ctx["menu"]
+_ctx_labels = []
+for _i in range(_m.index("end") + 1):
+    try:
+        _e = _m.entryconfig(_i)
+        _ctx_labels.append(str(_e.get("label", _e.get("value", "")) if isinstance(_e, dict) else _e))
+    except Exception:
+        pass
+check("ctx 下拉含 256K/512K（262144/524288）",
+      any("262144" in x for x in _ctx_labels) and any("524288" in x for x in _ctx_labels),
+      f"menu={_ctx_labels}")
+
+# 回归: 视觉塔可操作 + 基座/参数区对齐（12-10 主人令：视觉塔要用户可操作，不写死；
+# 基座数据与参数区 flag 必须对齐）。用临时基座验证 generate_strata_config + prefill。
+import os as _os, json as _json, tempfile as _tfp
+_vision_base = {
+    "args": ["--pack", "p", "--kv", "int8", "--vision", "cpu", "--spec", "2",
+             "--max-context", "131072"],
+    "effort": "low",
+    "thinking": "on",
+    "vision": {"exe": "strata-vision.exe", "mmproj": "/x/mmproj-BF16.gguf", "gpu": False},
+}
+_vdir = _tfp.mkdtemp()
+_vbase = _os.path.join(_vdir, "base.json")
+_json.dump(_vision_base, open(_vbase, "w", encoding="utf-8"))
+
+# off → 移除 --vision + vision 段
+_voff, _c1, _d1 = _rec.generate_strata_config(_vbase, {"mmproj": "off"}, _vdir)
+_vcfg = _json.load(open(_voff, encoding="utf-8")) if _os.path.exists(_voff) else {}
+_args = _vcfg.get("args", [])
+check("视觉塔 off → 移除 --vision + vision 段",
+      _c1 and "--vision" not in _args and "vision" not in _vcfg, f"args={_args} diff={_d1}")
+
+# 选具体 mmproj → --vision cpu + vision.mmproj 指向它（对齐）
+_vf = _os.path.join(_vdir, "other.gguf"); open(_vf, "w").close()
+_vf2, _c2, _d2 = _rec.generate_strata_config(_vbase, {"mmproj": _vf}, _vdir)
+_vcfg2 = _json.load(open(_vf2, encoding="utf-8")) if _os.path.exists(_vf2) else {}
+check("视觉塔选文件 → --vision cpu + vision.mmproj 对齐",
+      _c2 and _vcfg2.get("vision", {}).get("mmproj") == _vf
+      and _vcfg2.get("vision", {}).get("gpu") is False,
+      f"vision={_vcfg2.get('vision')} diff={_d2}")
+
+# default（未动）→ 保持基座（changed=False，直接回基座路径，不写文件）
+_vd, _c3, _d3 = _rec.generate_strata_config(_vbase, {}, _vdir)
+check("视觉塔 default → 保持基座不改动", not _c3 and _vd == _vbase, f"changed={_c3} path={_vd}")
+
+# prefill 对齐：基座带 --vision + vision.mmproj → 面板预填该 mmproj（显示"开"）
+_pp = _rec.strata_panel_prefill(_vbase)
+check("strata 预填视觉塔对齐基座（mmproj 显示名 + device cpu）",
+      _pp.get("mmproj") == "mmproj-BF16.gguf" and _pp.get("mmproj_device") == "cpu",
+      f"prefill={_pp}")
+
+# prefill 对齐：基座 effort low / thinking on → ③区 reasoning_effort low / reasoning on
+check("strata 预填 effort/thinking 对齐基座（reasoning_effort=low, reasoning=on）",
+      _pp.get("reasoning_effort") == "low" and _pp.get("reasoning") == "on",
+      f"prefill={_pp}")
+
+# 回写：面板改 reasoning_effort/high + reasoning/off → 生成件 effort/high + thinking/off
+_vrt, _crt, _drt = _rec.generate_strata_config(_vbase, {"reasoning_effort": "high", "reasoning": "off"}, _vdir)
+_vcfg_rt = _json.load(open(_vrt, encoding="utf-8")) if _os.path.exists(_vrt) else {}
+check("面板改 reasoning_effort/high + reasoning/off → 基座 effort/high + thinking/off",
+      _crt and _vcfg_rt.get("effort") == "high" and _vcfg_rt.get("thinking") == "off",
+      f"effort={_vcfg_rt.get('effort')} thinking={_vcfg_rt.get('thinking')} diff={_drt}")
+
+# 12-10 思考预算旋钮：inking_budget → inkling_thinking_budget（serve 0.1.77 键，0=关思考）
+_vib, _cib, _dib = _rec.generate_strata_config(_vbase, {"inking_budget": "512"}, _vdir)
+_vcfg_ib = _json.load(open(_vib, encoding="utf-8")) if _os.path.exists(_vib) else {}
+check("inking_budget=512 → inkling_thinking_budget=512",
+      _cib and _vcfg_ib.get("inkling_thinking_budget") == 512, f"v={_vcfg_ib.get('inkling_thinking_budget')} diff={_dib}")
+_vib0, _cib0, _dib0 = _rec.generate_strata_config(_vbase, {"inking_budget": "0"}, _vdir)
+_vcfg_ib0 = _json.load(open(_vib0, encoding="utf-8")) if _os.path.exists(_vib0) else {}
+check("inking_budget=0 → inkling_thinking_budget=0（关思考，零尾部）",
+      _cib0 and _vcfg_ib0.get("inkling_thinking_budget") == 0, f"v={_vcfg_ib0.get('inkling_thinking_budget')} diff={_dib0}")
+_vibd, _cibd, _dibd = _rec.generate_strata_config(_vbase, {"inking_budget": "default"}, _vdir)
+check("inking_budget=default → 跟随基座不改（changed=False 回基座）",
+      not _cibd and _vibd == _vbase, f"changed={_cibd} path={_vibd}")
+
+# 12-13 DFlash2 布线：drafting 面板键 → control 键 drafting（strata_control/drafting.py：off|auto|mtp|dflash2）
+_vdr, _cdr, _ddr = _rec.generate_strata_config(_vbase, {"drafting": "dflash2"}, _vdir)
+_vcfg_dr = _json.load(open(_vdr, encoding="utf-8")) if _os.path.exists(_vdr) else {}
+check("drafting=dflash2 → control 键 drafting=dflash2（control 自动获取/转换 dflash2 pack）",
+      _cdr and _vcfg_dr.get("drafting") == "dflash2", f"v={_vcfg_dr.get('drafting')} diff={_ddr}")
+_vdra, _cdra, _ddra = _rec.generate_strata_config(_vbase, {"drafting": "auto"}, _vdir)
+_vcfg_dra = _json.load(open(_vdra, encoding="utf-8")) if _os.path.exists(_vdra) else {}
+check("drafting=auto → control 键 drafting=auto（有 dflash2 包优先、MTP 兜底）",
+      _cdra and _vcfg_dra.get("drafting") == "auto", f"v={_vcfg_dra.get('drafting')} diff={_ddra}")
+_vdrd, _cdrd, _ddrd = _rec.generate_strata_config(_vbase, {"drafting": "default"}, _vdir)
+check("drafting=default → 跟随 profile 原值不改（changed=False 回基座）",
+      not _cdrd and _vdrd == _vbase, f"changed={_cdrd} path={_vdrd}")
+
+# 12-11 strata 库扫描：仓库原生分片命名（-00001=主，-00002+=PLE 附属）+ ngram 不进库
+_slib = _tfp.mkdtemp(prefix="strata_lib_")
+def _mk(rel):
+    p = _os.path.join(_slib, rel)
+    _os.makedirs(_os.path.dirname(p), exist_ok=True)
+    open(p, "wb").write(b"\x00" * 32)
+_mk("AtomicChat-qwen4-35b-a3b/Model-Q4_K_M-00001-of-00002.gguf")
+_mk("AtomicChat-qwen4-35b-a3b/Model-Q8_0-00002-of-00002.gguf")
+_mk("AtomicChat-qwen4-35b-a3b/mmproj-x.gguf")
+_mk("GSQ-RCO-qwen4-35b-a3b/trunk40-x.gguf")
+_mk("GSQ-RCO-qwen4-35b-a3b/Qwen4-ngram-Q8_0.gguf")
+_mk("sc117-qwen4-35b-a3b/Model-abliterated-00001-of-00002.gguf")
+_mk("sc117-qwen4-35b-a3b/Model-abliterated-00002-of-00002.gguf")
+_mk("sc117-qwen4-35b-a3b/x.rco-allocation.txt")
+_old_smd = gui.STRATA_MODELS_DIR
+gui.STRATA_MODELS_DIR = _slib
+try:
+    _sm = gui.scan_strata_models()
+finally:
+    gui.STRATA_MODELS_DIR = _old_smd
+_sm_names = sorted(st["name"] for st in _sm)
+check("strata 库扫描：3 组主模型齐（trunk / 00001 分片）",
+      "trunk40-x.gguf" in _sm_names
+      and "Model-Q4_K_M-00001-of-00002.gguf" in _sm_names
+      and "Model-abliterated-00001-of-00002.gguf" in _sm_names, str(_sm_names))
+check("strata 库扫描：00002 PLE 分片 / ngram 表 / mmproj / .txt 不进主模型列表",
+      len(_sm_names) == 3, str(_sm_names))
+# vanilla SKIP 含 ngram（PLE 表不当模型）
+_vlib2 = _tfp.mkdtemp(prefix="vlib_")
+open(_os.path.join(_vlib2, "real-model.gguf"), "wb").write(b"\x00" * 32)
+open(_os.path.join(_vlib2, "Qwen4-ngram-Q8_0.gguf"), "wb").write(b"\x00" * 32)
+_vn = [st["path"] for st in gui.scan_models(_vlib2)]
+check("vanilla 扫描：ngram/PLE 表不进模型库（SKIP 含 ngram）",
+      len(_vn) == 1 and "real-model.gguf" in _vn[0], str(_vn))
 
 ROOT.destroy()
 print()

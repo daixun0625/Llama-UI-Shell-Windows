@@ -53,7 +53,10 @@ app.tree.selection_set(zid); app.tree.focus(zid); app._on_select()
 print("picked:", app.tree.item(zid, "values")[0])
 
 # 2) 参数：LocModel 引擎 + 快速档
-app.img_engine_var.set(r"C:\Users\dx\AppData\Local\LocModel\engines\sd\master-1106-532d2c1-vulkan\sd-cli.exe")
+# 动态取最新 LocModelData sd 引擎（11-27 教训同 e2e_text：轮转不弄死门禁）
+_sd = sorted(glob.glob(r"C:\Users\dx\AppData\Local\LocModelData\engines\sd\master-*\sd-cli.exe"))
+assert _sd, "LocModelData 无 sd 引擎（LocModel 未安装？）"
+app.img_engine_var.set(_sd[-1])
 app.ipv["steps"].set("8")
 app.ipv["res"].set("768")
 app.ipv["seed"].set("1234")

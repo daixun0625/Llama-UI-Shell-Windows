@@ -18,6 +18,7 @@ recommend.py — 推理参数推荐引擎（llama-shell macOS 版）
 from __future__ import annotations
 
 import json
+import glob
 import time
 import os
 import re
@@ -1028,6 +1029,10 @@ def _is_ik_binary(binary: str) -> bool:
     return "/ik" in b or (ref and b == ref)
 
 
+# 最近一次 strata 生成信息：(config 路径, 是否相对基座有改动, diff 列表)——GUI「运行/生成」后回显用
+LAST_STRATA_GEN = ("", False, [])
+
+
 def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
                   port: int = 8080, host: str = "127.0.0.1", extra: list | None = None,
                   dynamic_moe: bool = False,
@@ -1036,9 +1041,41 @@ def build_command(st: dict, hw: Hardware, plan: dict, binary: str,
                   clear_mode: str = "override") -> list:
     """把 plan 翻译成 llama-server 参数（本地自动探测最高 bin/llama-b*；llama-server / llama-cli 通用）；
     tosh 二进制缺 moe-cache-* 旗标时自动省略。
+    Strata 引擎：strata.exe serve --profile <config> --host --port
     clear_mode:
       - "override"（默认）：框架 + 面板参数（default 跳过）+ 用户 override（去重）
       - "clear"：仅框架（binary -m 模型 --host --port）+ 用户 override，**无任何自动参数**"""
+    # Strata 引擎：python.exe serve/server.py --engine strata --config <profile> --host --port（bat 同款）
+    # 12-08 主人令：面板参数区数据 → 生成后端 JSON（同 vanilla 生成命令）→ 运行执行
+    global LAST_STRATA_GEN
+    is_strata = (params or {}).get("_engine") == "strata" or (binary == STRATA_BIN and bool(STRATA_SERVER))
+    if is_strata:
+        # 服务路径：GUI 当前生效值（engbar 可改）优先，缺省用模块常量
+        server = (params or {}).get("strata_server") or STRATA_SERVER
+        prof_dir = (params or {}).get("strata_profile_dir") or STRATA_CONTROL_DIR
+        # 1) 解析基座 profile（预设目录里的日常档 / 用户预制的 json）
+        base = resolve_strata_profile(st, (params or {}).get("strata_profile"), profile_dir=prof_dir)
+        # 2) 按面板参数生成后端 JSON（args 未变 → 直接用基座，不产生新文件）
+        if base:
+            config, changed, diff = generate_strata_config(base, params, STRATA_GEN_DIR)
+        else:
+            config = st.get("path", "").replace(".gguf", "").replace(".strata", "") + ".json"
+            changed, diff = False, []
+        LAST_STRATA_GEN = (config, changed, diff)
+        cmd = [binary, server, "--engine", "strata", "--config", config,
+               "--host", host, "--port", str(port)]
+        if clear_mode == "clear":
+            if override_args:
+                import shlex
+                cmd += shlex.split(override_args.strip())
+        else:
+            # 面板参数已生成进 JSON；ovr 覆盖区仍透传给 server.py CLI
+            if override_args:
+                import shlex
+                cmd += shlex.split(override_args.strip())
+        if extra:
+            cmd += extra
+        return cmd
     cmd = [binary, "-m", st["path"], "--host", host, "--port", str(port)]
     if clear_mode == "clear":
         # 清空模式：不加任何面板/自动参数，直接加用户自定义覆盖
@@ -1164,17 +1201,269 @@ def _find_vanilla_bin() -> str:
 if sys.platform == "win32":
     # Windows 双引擎基座：vanilla（主人现役 Vulkan 构建）+ ik（本地 MSVC 构建）；
     # tosh 不可用（Metal 仅 macOS）→ 留空，GUI 侧隐藏该行。
+    # Strata：独立引擎（strata.exe serve --profile），走 OpenAI 兼容 API
     VANILLA_BIN = _find_vanilla_bin()
     TOSH_BIN = ""
     IK_BIN = r"D:\ik-win\bin\llama-server.exe"   # ik_llama.cpp Windows 构建（纯 CPU AVX2；缺失时 GUI 提示）
+    STRATA_BIN = r"D:\strata\control\python\python.exe"   # Strata 引擎解释器
+    STRATA_SERVER = r"D:\strata\control\serve\server.py"  # server.py --engine strata --config <profile>
+    STRATA_CONTROL_DIR = r"D:\strata\control"             # profile 预设文件目录（日常档）
+    STRATA_GEN_DIR = os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
+                                  "LlamaShell", "strata-gen")   # 面板→JSON 生成目录（每基座一份，覆盖写）
 else:
     VANILLA_BIN = _find_vanilla_bin()
     TOSH_BIN = "/Applications/ToshLLM.app/Contents/Resources/bin/llama-server"
     IK_BIN = "/Volumes/CT/ik/bin/llama-server"    # 第三引擎：ik_llama.cpp（纯 CPU AVX2，本机 35B MoE 最快 ~20 t/s）
+    STRATA_BIN = ""  # Strata 暂无 macOS 打包
+    STRATA_SERVER = ""
+    STRATA_CONTROL_DIR = ""
+    STRATA_GEN_DIR = ""
+
+# ---------------- Strata：面板参数 → profile JSON（生成后端命令） ----------------
+# 面板 (ctk, ctv) → 引擎 --kv（引擎只接受 k8v4/int8/q4_0/fp16/fp8/k8v8；无映射的混合档保留基座值）
+STRATA_KV_MAP = {
+    ("q8_0", "q4_0"): "k8v4",
+    ("q8_0", "q8_0"): "int8",
+    ("q4_0", "q4_0"): "q4_0",
+    ("f16",  "f16"):  "fp16",
+    ("fp8",  "fp8"):  "fp8",
+}
+# 引擎 --kv → 面板 (ctk, ctv)（反向预填）
+STRATA_KV_REVERSE = {
+    "k8v4": ("q8_0", "q4_0"),
+    "int8": ("q8_0", "q8_0"),
+    "k8v8": ("q8_0", "q8_0"),
+    "q4_0": ("q4_0", "q4_0"),
+    "fp16": ("f16", "f16"),
+    "fp8":  ("fp8", "fp8"),
+}
+
+
+def resolve_strata_profile(st: dict, profile_name: str = None, profile_dir: str = None) -> str:
+    """解析 Strata profile 基座 JSON 全路径。
+    优先级：显式 profile_name（basename→profile_dir）→ st["strata_profile"]（自动关联）
+    → 模型目录同名 .json → profile_dir（默认 D:\\strata\\control）下按 family 取 mtime 最新。"""
+    ctl = profile_dir or STRATA_CONTROL_DIR
+    raw = profile_name or st.get("strata_profile") or ""
+    if raw and ctl:
+        p = raw if os.path.isabs(raw) else os.path.join(ctl, raw)
+        if os.path.exists(p):
+            return p
+    # 自动推断：模型目录同名 .json
+    if st.get("path"):
+        cand = st["path"].replace(".gguf", "").replace(".strata", "") + ".json"
+        if os.path.exists(cand):
+            return cand
+    # 兜底：family 匹配，mtime 最新（日常档）
+    fam = st.get("strata_family") or ""
+    if fam and ctl:
+        cands = [c for c in sorted(glob.glob(os.path.join(ctl, f"strata-*{fam}*.json")))
+                 if os.path.basename(c) != "BUNDLE.json"]
+        # fallback: GSQ-RCO 量化目录
+        if not cands and "GSQ-RCO" in fam:
+            cands = [c for c in sorted(glob.glob(os.path.join(ctl, f"strata-*qwen4-35b-a3b*.json")))
+                     if os.path.basename(c) != "BUNDLE.json"]
+        if cands:
+            cands.sort(key=lambda c: (os.path.getmtime(c), c))
+            return cands[-1]
+    return ""
+
+
+def strata_panel_prefill(profile_path: str) -> dict:
+    """反向解析 profile JSON 的引擎 args → 面板参数值（Strata 模型选中时预填 ①② 区）。
+    可映射：--max-context→ctx、--kv→(ctk,ctv)、--spec→(spec_type,spec_draft_n_max)、
+    --prefill→ubatch。未出现的 flag 不预填（面板保留全局默认）。"""
+    out = {}
+    if not profile_path or not os.path.exists(profile_path):
+        return out
+    try:
+        cfg = json.load(open(profile_path, encoding="utf-8"))
+    except Exception:
+        return out
+    args = cfg.get("args", [])
+
+    def gv(k):
+        return args[args.index(k) + 1] if k in args else None
+
+    ctx = gv("--max-context") or gv("--max-ctx")
+    if ctx:
+        out["ctx"] = str(ctx)
+    kv = gv("--kv")
+    if kv in STRATA_KV_REVERSE:
+        out["cache_type_k"], out["cache_type_v"] = STRATA_KV_REVERSE[kv]
+    spec = gv("--spec")
+    if spec and spec != "off":
+        out["spec_type"] = "ngram-cache"
+        out["spec_draft_n_max"] = str(spec)
+    elif spec == "off" or cfg.get("drafting") == "off":
+        out["spec_type"] = "off"
+    pre = gv("--prefill")
+    if pre:
+        out["ubatch"] = str(pre)
+    # effort / thinking → ③区（对齐基座：effort low → reasoning_effort low；thinking on → reasoning on）
+    eff = cfg.get("effort")
+    if eff:
+        out["reasoning_effort"] = eff
+    think = cfg.get("thinking")
+    if think in ("on", "off", "auto"):
+        out["reasoning"] = think
+    # mmproj → 视觉塔：基座带 --vision + vision 段（mmproj）→ 面板预填该 mmproj（对齐基座，显示"开"）；
+    # device 由 vision.gpu 决定（false=cpu/RAM，主人令）
+    if gv("--vision") is not None or "--vision" in args:
+        vsec = cfg.get("vision")
+        if isinstance(vsec, dict) and vsec.get("mmproj"):
+            out["mmproj"] = os.path.basename(vsec["mmproj"])[:30]
+            out["mmproj_device"] = "gpu" if vsec.get("gpu") else "cpu"
+    return out
+
+
+def generate_strata_config(base_path: str, params: dict, out_dir: str = None) -> tuple:
+    """按面板参数克隆基座 profile JSON、覆盖对应引擎 args，写到生成目录。
+    可映射键：ctx→--max-context、(ctk,ctv)→--kv、spec_type/spec_draft_n_max→--spec、
+    ubatch→--prefill、mmproj(+mmproj_device,image_max_tokens)→--vision(+--vision-tokens)。
+    其余键（ngl/batch/flash_attn/agent 等）Strata 引擎无对应 flag，保留基座值。
+    返回 (config_path, changed)：args 未变 → 直接回基座路径（不写文件，预设目录保持干净）。"""
+    import json as _json
+    cfg = _json.load(open(base_path, encoding="utf-8"))
+    args = list(cfg.get("args", []))
+    p = {k: str(v).strip() for k, v in (params or {}).items() if v not in (None, "")}
+    changed = False
+    diff = []   # 相对基座的实际改动（供 GUI 回显"你改的确实生效了"）
+
+    def cur(flag):
+        return args[args.index(flag) + 1] if flag in args else None
+
+    def setarg(flag, val):
+        nonlocal args, changed
+        had = flag in args
+        if had:
+            i = args.index(flag)
+            del args[i:i + 2]
+            changed = True
+            if val is None:
+                diff.append(f"{flag}=移除")
+        if val is not None:
+            args += [flag, str(val)]
+            changed = True
+            diff.append(f"{flag}={val}")
+
+    # ctx → --max-context（旧档 --max-ctx 同名处理）
+    ctx = p.get("ctx")
+    if ctx and ctx.isdigit():
+        flag = "--max-context" if "--max-context" in args else ("--max-ctx" if "--max-ctx" in args else "--max-context")
+        if cur(flag) != ctx:
+            setarg(flag, ctx)
+    # (ctk, ctv) → --kv（无映射的混合档不动，保留基座）
+    kv = STRATA_KV_MAP.get((p.get("cache_type_k", ""), p.get("cache_type_v", "")))
+    if kv:
+        if cur("--kv") != kv:
+            setarg("--kv", kv)
+    # spec_type → --spec（off=移除；ngram-*=深度；auto/mtp/空=保留基座）
+    st_ = p.get("spec_type", "")
+    if st_ == "off":
+        if cur("--spec") is not None:
+            setarg("--spec", None)
+            cfg["drafting"] = "off"
+    elif st_ in ("ngram-simple", "ngram-cache", "on"):
+        nmax = p.get("spec_draft_n_max", "")
+        if not nmax or nmax == "default":
+            nmax = "2"
+        if cur("--spec") != nmax:
+            setarg("--spec", nmax)
+    # ubatch → --prefill
+    ub = p.get("ubatch")
+    if ub and ub.isdigit():
+        if cur("--prefill") != ub:
+            setarg("--prefill", ub)
+    # mmproj → 视觉塔（主人令：默认 RAM=cpu；off=关视觉塔，具体文件=用该 mmproj，default=保持基座）
+    mm = p.get("mmproj", "")
+    _mm_off = mm in ("off", "none")
+    _mm_file = mm not in ("off", "none", "default", "不配置", "")
+    if _mm_off:
+        # 显式关视觉塔：移除 --vision（带值则连值一起，裸 flag 只删自身，别误删下一个 flag）
+        if "--vision" in args:
+            i = args.index("--vision")
+            if i + 1 < len(args) and not args[i + 1].startswith("-"):
+                del args[i:i + 2]
+            else:
+                del args[i]
+            changed = True
+            diff.append("--vision=移除")
+        if isinstance(cfg.get("vision"), dict):
+            del cfg["vision"]
+            changed = True
+            diff.append("vision段=移除")
+    elif _mm_file:
+        mmd = p.get("mmproj_device", "")
+        dev = "gpu" if mmd == "gpu" else "cpu"
+        if cur("--vision") != dev:
+            setarg("--vision", dev)
+        if isinstance(cfg.get("vision"), dict):
+            if cfg["vision"].get("mmproj") != mm:
+                cfg["vision"]["mmproj"] = mm
+                changed = True
+                diff.append(f"vision.mmproj={os.path.basename(mm)}")
+            if cfg["vision"].get("gpu", False) != (dev == "gpu"):
+                cfg["vision"]["gpu"] = (dev == "gpu")
+                changed = True
+                diff.append(f"vision.gpu={dev}")
+    # 其余（default/空）：视觉塔跟随基座，不动
+    # effort / thinking → 基座（③区改动同步到 profile：reasoning_effort → effort，reasoning → thinking）
+    reff = p.get("reasoning_effort", "")
+    if reff in ("minimal", "low", "medium", "high", "xhigh", "max", "none"):
+        if cfg.get("effort") != reff:
+            cfg["effort"] = reff
+            changed = True
+            diff.append(f"effort={reff}")
+    rth = p.get("reasoning", "")
+    if rth in ("on", "off", "auto"):
+        if cfg.get("thinking") != rth:
+            cfg["thinking"] = rth
+            changed = True
+            diff.append(f"thinking={rth}")
+    # inking_budget → inkling_thinking_budget（12-10 思考预算旋钮）：非 default 才写，
+    # "0"=关思考（零尾部）；数字=封顶总思考 token（前置+尾部共用）；default/空=跟随基座，不动
+    ib = p.get("inking_budget", "")
+    if ib not in ("", "default"):
+        if cfg.get("inkling_thinking_budget") != int(ib):
+            cfg["inkling_thinking_budget"] = int(ib)
+            changed = True
+            diff.append(f"inkling_thinking_budget={ib}")
+    # drafting（12-13 DFlash2 布线）：control 键 drafting=off|auto|mtp|dflash2（strata_control/drafting.py）；
+    # default/空=保留 profile 原值不动；auto=有 dflash2 包优先、MTP 兜底；dflash2=control 自动获取/转换
+    # 对应模型的 dflash2 pack（Qwen4 = qwen4-35b-a3b-dflash2.q4_0.pack）并组装 --draft* argv
+    dr = p.get("drafting", "")
+    if dr not in ("", "default"):
+        if cfg.get("drafting") != dr:
+            cfg["drafting"] = dr
+            changed = True
+            diff.append(f"drafting={dr}")
+    if not changed:
+        return base_path, False, []
+    cfg["args"] = args
+    cfg["args_written"] = args
+    out = out_dir or STRATA_GEN_DIR
+    os.makedirs(out, exist_ok=True)
+    # 唯一文件名 = 参数集哈希：主人改了参数 → 肉眼可见的新 json（不再“同一个旧 json”）
+    import hashlib
+    h = hashlib.md5(" ".join(args).encode()).hexdigest()[:8]
+    out_path = os.path.join(out, os.path.splitext(os.path.basename(base_path))[0] + f"-shell-{h}.json")
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        _json.dump(cfg, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, out_path)
+    # 清掉同基座的旧生成文件（不同参数集的僵尸 json，避免主人误以为在跑旧档）
+    for old in glob.glob(os.path.join(out, os.path.splitext(os.path.basename(base_path))[0] + "-shell*.json")):
+        if os.path.abspath(old) != os.path.abspath(out_path):
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+    return out_path, True, diff
 
 
 def pick_engine(st: dict, hw: Hardware, forced: str = "auto") -> tuple:
-    """返回 (engine, binary, notes)。forced: auto/vanilla/tos/ik（GUI 引擎单选）。
+    """返回 (engine, binary, notes)。forced: auto/vanilla/tos/ik/strata（GUI 引擎单选）。
     macOS 三引擎（实测 Gemma4-26B-A4B 纯 CPU：ToshLLM 13.4 t/s > vanilla 9.3 t/s）：
     - 有 Metal 计算 GPU → tosh（AutoMemoryPlan 最优切分）
     - MoE（纯 CPU 也快）→ tosh（其 CPU MoE 内核更快，dynamic-moe 默认 off）
@@ -1183,28 +1472,33 @@ def pick_engine(st: dict, hw: Hardware, forced: str = "auto") -> tuple:
     - 有独显（Vulkan 可 offload）→ vanilla（35B MoE 实机 22 t/s，快过纯 CPU ik ~15 t/s）
     - 无独显纯 CPU → ik（ik_llama.cpp AVX2 MoE 内核更快）
     - forced=ik 任何平台都可显式选用（纯 CPU AVX2 路线）
+    - forced=strata → Strata 引擎（strata.exe serve --profile），需配置 profile
     """
     notes = []
     if sys.platform == "win32":
         ik_ok = os.path.exists(IK_BIN)
+        strata_ok = os.path.exists(STRATA_BIN) and os.path.exists(STRATA_SERVER)
         if st.get("is_moe") and hw.has_gpu:
             engine = "vanilla"
             reason = "MoE + 独显 → vanilla（Vulkan offload 实机 22 t/s > 纯 CPU ik）"
         elif st.get("is_moe"):
-            engine = "ik" if ik_ok else "vanilla"
-            reason = "MoE 纯 CPU → ik（AVX2 MoE 内核更快）" if ik_ok else "MoE 纯 CPU → vanilla（ik 二进制缺失）"
+            # 12-08 主人令：Windows 精简 ik（Strata 76+ t/s 覆盖纯 CPU 场景）→ 推荐回 vanilla
+            engine = "vanilla"
+            reason = "MoE 纯 CPU → vanilla（ik 已精简；大模型请改用 Strata 引擎）"
         else:
             engine = "vanilla"
             reason = "dense → vanilla" + ("（Vulkan offload）" if hw.has_gpu else "（纯 CPU）")
         notes.append(reason)
         forced = (forced or "auto").lower()
-        if forced in ("vanilla", "ik"):
+        if forced in ("vanilla", "ik", "strata"):
             want = forced
             if want != engine:
-                notes.append(f"用户指定 → {want}" + ("（纯 CPU AVX2）" if want == "ik" else ""))
+                notes.append(f"用户指定 → {want}" + ("（纯 CPU AVX2）" if want == "ik" else ("（Strata 引擎，需 profile）" if want == "strata" else "")))
                 engine = want
             if want == "ik" and not ik_ok:
                 notes.append(f"⚠ ik 二进制缺失（{IK_BIN}）")
+            if want == "strata" and not strata_ok:
+                notes.append(f"⚠ Strata 二进制缺失（{STRATA_BIN}）")
         elif forced in ("tosh", "tos"):
             notes.append("⚠ tosh 仅 macOS 可用 → 已按 vanilla 处理")
     else:
@@ -1240,9 +1534,11 @@ def pick_engine(st: dict, hw: Hardware, forced: str = "auto") -> tuple:
 
 
 def binary_for(engine: str) -> str:
-    """ik → ik_llama.cpp 纯 CPU；tosh/auto(且 ToshLLM 存在) → ToshLLM；否则本地最高编号 llama-b*。"""
+    """ik → ik_llama.cpp 纯 CPU；tosh/auto(且 ToshLLM 存在) → ToshLLM；strata → Strata 引擎；否则本地最高编号 llama-b*。"""
     if engine == "ik":
         return IK_BIN
+    if engine == "strata":
+        return STRATA_BIN
     if engine in ("tosh", "auto") and os.path.exists(TOSH_BIN):
         return TOSH_BIN
     return VANILLA_BIN

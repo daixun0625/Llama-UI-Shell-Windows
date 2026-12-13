@@ -93,7 +93,7 @@ def _find_default_llama_server() -> str:
             return prod
     return VANILLA_BIN_FALLBACK
 VANILLA_BIN_DEFAULT = _find_default_llama_server()
-SKIP = ("mmproj", "clip", "whisper", "lora")   # 11-28 主人令：mtp 变体（如整模+MTP 的 -mtp.gguf）进主模型库
+SKIP = ("mmproj", "clip", "whisper", "lora", "ngram")   # 11-28 主人令：mtp 变体（如整模+MTP 的 -mtp.gguf）进主模型库；12-11：ngram/PLE 表是附属件不是主模型
 
 # 配置文件（模型库路径、引擎路径等）
 import json as _json
@@ -126,6 +126,12 @@ if _cfg.get("custom_srv"):
         _cfg.pop("custom_srv", None)
         _save_config(_cfg)
 MODELS_DIR = _cfg.get("models_dir", MODELS_DIR_DEFAULT)
+STRATA_MODELS_DIR = _cfg.get("strata_models_dir", r"D:\Strata-data\models")  # Strata 模型库（dirbar 可改）
+# Strata 服务路径（engbar 可改，同 vanilla）：控制目录下 python/python.exe + serve/server.py + profile 预设
+STRATA_DIR = _cfg.get("strata_dir", _cfg.get("strata_control_dir", r"D:\strata\control"))
+STRATA_CONTROL_DIR = STRATA_DIR
+STRATA_PY = os.path.join(STRATA_DIR, "python", "python.exe")   # Strata 解释器（= 引擎 binary）
+STRATA_SRV = os.path.join(STRATA_DIR, "serve", "server.py")   # server.py --engine strata --config <json>
 VANILLA_ABS = _cfg.get("vanilla_bin", os.path.abspath(VANILLA_BIN_DEFAULT))
 TOSH_ABS = _cfg.get("tosh_bin", TOSH_BIN_DEFAULT)
 IK_ABS = _cfg.get("ik_bin", IK_BIN_DEFAULT)   # 第三引擎 ik_llama.cpp（Windows=本地构建 D:\ik-win）
@@ -139,9 +145,21 @@ FREE_EDIT_KEYS = {"ngl", "threads", "spec_draft_model", "spec_draft_n_max", "spe
                   "mmproj", "mmproj_device", "lora",
                   "moe_cache_mib", "cache_ram"}   # moe_cache_mib/cache_ram 允许输入候选表之外的具体数字
 
-# 12-03 Mac 同步：③ 区（采样/思考）12 键——预填不复位/不叠加（用户采样设定跨模型保留）
+# llama.cpp 专用参数（Strata 引擎不适用，会被灰掉）
+# 12-08 主人令：放开 ctk/ctv/mm/mmproj-device/agent（Strata 模式下不灰，保持可编辑）
+LLAMA_CPP_ONLY_KEYS = {"ngl", "threads", "cpu_moe", "moe_cache_mib", "batch", "ubatch", "no_warmup",
+                       "image_min_tokens", "image_max_tokens",
+                       "lora", "spec_type",
+                       "spec_draft_model", "spec_draft_n_max", "spec_draft_cache_type_k",
+                       "spec_draft_cache_type_v", "flash_attn", "mlock", "numa", "tensor_split",
+                       "n_gpu_layers", "main_gpu", "gpu_layers_draft", "rpc_servers", "gqa"}
+
+# 12-03 Mac 同步：③ 区（采样/思考）——预填不复位/不叠加（用户采样设定跨模型保留）
+# 12-10：加 inking_budget（strata 思考预算旋钮，serve 键名 inkling_thinking_budget，0=关），共 13 键
+# 12-13：加 drafting（MTP/DFlash2 草稿模式，control 键名 drafting=off|auto|mtp|dflash2，default=不动 profile 原值），共 14 键
 ZONE3_KEYS = {"temp", "top_k", "top_p", "min_p", "repeat_penalty", "presence_penalty",
-              "frequency_penalty", "seed", "repeat_last_n", "reasoning", "reasoning_effort", "jinja"}
+              "frequency_penalty", "seed", "repeat_last_n", "reasoning", "reasoning_effort", "jinja",
+              "inking_budget", "drafting"}
 
 def _build_mtp_cands(models_dir: str) -> tuple:
     """返回 (MTP_CANDS, MTP_DISPLAY, MTP_MAP)。
@@ -300,12 +318,17 @@ def bench_once(port: int, host: str = "127.0.0.1", n: int = 48) -> float:
 
 def scan_models(models_dir: str = None) -> list:
     """后台线程用：解析所有主模型头，返回 st 列表。"""
+    import re as _re
     if models_dir is None:
         models_dir = MODELS_DIR
     out = []
     for p in sorted(glob.glob(os.path.join(models_dir, "*.gguf"))):
         b = os.path.basename(p)
         if any(s in b.lower() for s in SKIP):
+            continue
+        # 分片去重（12-11）：*-0000N-of-M*.gguf 仅首分片当主模型，非首分片（00002+）跳过
+        _m = _re.search(r"-(\d+)-of-\d+\.gguf$", b.lower())
+        if _m and int(_m.group(1)) > 1:
             continue
         try:
             h = gguf_fast.parse_gguf_header(p)
@@ -316,6 +339,85 @@ def scan_models(models_dir: str = None) -> list:
                   "error": str(e)}
         out.append(st)
     return out
+
+
+def scan_strata_models() -> list:
+    """扫描 Strata 模型库（dirbar「Strata库」可改，默认 D:\\Strata-models）+ 关联 Strata profile 配置。
+    返回与 scan_models 兼容的 st 列表，额外带 strata=True / strata_profile 键。
+    每个模型目录的主模型识别（12-11 三组实盘修复）：
+    - trunk*.gguf / *.strata（Strata UI 原生命名）
+    - 仓库原生分片 *-00001-of-N.gguf（AtomicChat/sc117 等直接下 HF 仓库的组）
+    附属件不进主模型列表：-00002-of-N 及以后分片（Qwen4 族第 2 片=PLE ngram 表）、
+    ple/lora/mmproj/clip/whisper/mtp/ngram 子串文件、.json/.txt/.bin。"""
+    import glob, re
+    out = []
+    if not os.path.isdir(STRATA_MODELS_DIR):
+        return out
+    # 每个子目录 = 一个 Strata 模型家族
+    for family_dir in sorted(glob.glob(os.path.join(STRATA_MODELS_DIR, "*"))):
+        if not os.path.isdir(family_dir):
+            continue
+        family = os.path.basename(family_dir)
+        if family == "packs":   # 12-11：packs/ 不是模型家族，跳过避免重复扫 trunk
+            continue
+        main_files = []
+        for f in sorted(os.listdir(family_dir)):
+            fl = f.lower()
+            if any(s in fl for s in ("ple", "lora", "mmproj", "clip", "whisper", "mtp", "ngram")):
+                continue
+            if f.endswith(".strata"):
+                main_files.append(f)
+                continue
+            if not fl.endswith(".gguf"):
+                continue   # .json/.txt/.bin 等附属件跳过
+            if fl.startswith("trunk"):
+                main_files.append(f)
+                continue
+            m = re.search(r"-(\d+)-of-\d+\.gguf$", fl)
+            if m and int(m.group(1)) > 1:
+                continue   # 非首分片 = PLE 表/附属件
+            main_files.append(f)
+        for mf in main_files:
+            p = os.path.join(family_dir, mf)
+            b = os.path.basename(p)
+            try:
+                h = gguf_fast.parse_gguf_header(p)
+                st = recommend.model_stats(h)
+            except Exception:
+                st = {"name": b, "path": p, "file_gb": round(os.path.getsize(p) / 1e9, 1),
+                      "is_moe": True, "total_b": 0, "active_b": 0}
+            st["path"] = p
+            st["strata"] = True
+            st["strata_family"] = family
+            st["name"] = b  # 原始文件名
+            # 关联 Strata profile：D:\strata\control\strata-<family>-*.json 中匹配
+            profile = _find_strata_profile(family, b)
+            if profile:
+                st["strata_profile"] = os.path.basename(profile)
+            out.append(st)
+    return out
+
+
+def _find_strata_profile(family: str, model_name: str) -> str:
+    """在 D:\\strata\\control 下找匹配 family 的 Strata profile 配置。
+    取**最近修改**的那个（日常档语义：unc36 等定案档总是最后写入的），
+    避免字母序误选中 A/B 实验档（balanced/abliterated）。"""
+    import glob
+    cands = sorted(glob.glob(os.path.join(STRATA_CONTROL_DIR, f"strata-*{family}*.json")))
+    # fallback: GSQ-RCO 量化目录下的 trunk，profile 里含基座模型名 qwen4-35b-a3b
+    if not cands and "GSQ-RCO" in family:
+        cands = sorted(glob.glob(os.path.join(STRATA_CONTROL_DIR, f"strata-*qwen4-35b-a3b*.json")))
+    if not cands:
+        # 也试试 family 不含 'custom' 的短名
+        short = family.split("-custom")[0] if "-custom" in family else family
+        cands = sorted(glob.glob(os.path.join(STRATA_CONTROL_DIR, f"strata-{short}*.json")))
+    # 排除 BUNDLE.json 等配置文件
+    cands = [c for c in cands if os.path.basename(c) != "BUNDLE.json"]
+    if not cands:
+        return ""
+    # mtime 最新优先（同 mtime 才按名字排）
+    cands.sort(key=lambda c: (os.path.getmtime(c), c))
+    return cands[-1]
 
 
 # ---------------- llama.cpp 联网升级（11-19） ----------------
@@ -627,6 +729,32 @@ IMAGE_FMTS = ["png", "jpg", "webp"]
 IMG_ENGINE_DEFAULT = SDCLI_DEFAULT
 IMG_RESERVE_DEFAULT = TOSH_BIN_DEFAULT
 
+# ================= 12-11 主人令：图片页预留第二引擎 = H3-ncnn（122G H3 模型树，视频+音频 .webm） =================
+def _find_h3_ncnn_exe() -> str:
+    """H3-ncnn exe 自动探测：D:\\Apps\\h3-ncnn-vulkan 下最新日期 build 目录（新 release 落盘即自动跟上）。"""
+    if not IS_WIN:
+        return ""
+    import glob as _g
+    cands = _g.glob(r"D:\Apps\h3-ncnn-vulkan\h3-ncnn-vulkan-*\h3-ncnn-vulkan.exe")
+    return sorted(cands)[-1] if cands else ""
+
+H3_NCNN_EXE_DEFAULT = _cfg.get("h3_exe") or _find_h3_ncnn_exe()
+H3_NCNN_MODEL_DIR = _cfg.get("h3_model_dir") or (r"D:\models\h3-ncnn\h3" if IS_WIN else "")
+H3_NCNN_TMPDIR = _cfg.get("h3_weight_tmpdir") or (r"D:\models\h3-ncnn\.weight-tmp" if IS_WIN else "")
+# 12-11 主人令：H3 预算固定 3584/4096（VRAM/RAM，高于 README 表值 = 多驻权重提速；
+# 表底见 share/doc/README.md：640×352·56f=1408/1408 → 1280×736·243f=1664/12416）
+H3_NCNN_VRAM_BUDGET = int(_cfg.get("h3_vram_budget") or 3584)
+H3_NCNN_RAM_BUDGET = int(_cfg.get("h3_ram_budget") or 4096)
+
+
+def is_h3ncnn_engine(engine_bin: str) -> bool:
+    return bool(engine_bin) and os.path.basename(engine_bin).lower().startswith("h3-ncnn")
+
+
+def _h3_canvas_for_res(base: int) -> str:
+    """面板基础分辨率(长边) → H3 画布：≤768→384,256；≥1024→832,480（预算统一 3584/4096，12-11 主人令）。"""
+    return "384,256" if base <= 768 else "832,480"
+
 def _aspect_wh(aspect: str, base: int) -> tuple:
     """宽高比 × 基础尺寸(短边) → (宽, 高)；长边=base，取 8 的倍数（sd-cli 要求）。"""
     try:
@@ -854,6 +982,53 @@ def build_image_command(model: dict, p: dict, out_dir: str, img_engine: str,
     return cmd, out
 
 
+def build_h3_command(model: dict, p: dict, out_dir: str, engine_bin: str):
+    """12-11：预留第二引擎 H3-ncnn（视频+音频 .webm）。
+    面板映射：res≤768→384,256 · res≥1024→832,480；竖版宽高比(9:16/4:5/5:4)翻转 W/H；
+    帧数固定 56@24fps；步数：default/低档→-l 5（pi-H3 4步极速 bank，~13min/条），
+    32/50→-l 50（标准 50 步，本机 host-visible 未验证，尝试用）；种子 -1/空→42。
+    预算固定 3584/4096（12-11 主人令）。返回 (cmd_list, out_file, env_extra)。"""
+    try:
+        base = int(str(p.get("res") or "768"))
+    except (ValueError, TypeError):
+        base = 768
+    canvas = _h3_canvas_for_res(base)
+    w, h = [int(x) for x in canvas.split(",")]
+    if str(p.get("aspect") or "16:9") in ("9:16", "4:5", "5:4"):
+        w, h = h, w
+    steps = str(p.get("steps") or "default").strip()
+    l50 = steps in ("32", "50")
+    seed = str(p.get("seed") or "").strip()
+    if seed in ("", "default", "-1"):
+        seed = "42"
+    prompt = str(p.get("prompt") or "").strip()
+    os.makedirs(out_dir, exist_ok=True)
+    ts = time.strftime("%H%M%S")
+    out = os.path.join(out_dir, f"h3_{ts}.webm")
+    ref = str(p.get("ref") or "").strip()
+    if ref:
+        # 12-11：参考图（首帧）→ FL2VA 单关键帧（-i）；双关键帧待面板扩展
+        task, extra = "fl2va", ["-i", ref]
+    else:
+        task, extra = "t2va", []
+    cmd = [engine_bin,
+           "-t", task,
+           "-p", prompt,
+           "-s", f"{w},{h}",
+           "-f", "56",
+           "-l", "50" if l50 else "5",
+           "-r", seed,
+           "-m", model.get("model") or H3_NCNN_MODEL_DIR,
+           "--vram-budget", str(H3_NCNN_VRAM_BUDGET),
+           "--ram-budget", str(H3_NCNN_RAM_BUDGET)]
+    cmd += extra
+    cmd += ["-o", out]
+    env = {"H3_WEIGHT_TMPDIR": model.get("h3_tmpdir") or H3_NCNN_TMPDIR}
+    return cmd, out, env, {"canvas": f"{w},{h}", "l50": l50, "seed": seed, "task": task,
+                           "vram": H3_NCNN_VRAM_BUDGET, "ram": H3_NCNN_RAM_BUDGET,
+                           "tmpdir": env["H3_WEIGHT_TMPDIR"]}
+
+
 class _InfoBox:
     """12-04 主人令：规划器提示框 Label→Text+滚动条 shim——
     既有调用点 self.info.config(text=..., fg=...) 全部不变，底层换可滚动 Text。"""
@@ -1067,13 +1242,28 @@ class App:
                        command=lambda: self._browse_engine("tosh")).pack(side="left", padx=(0, 6))
         else:
             self.tosh_entry = None
-        ttk.Label(engbar, text="ik:", width=5, anchor="w").pack(side="left")
         self.ik_var = tk.StringVar(value=IK_ABS)
-        self.ik_entry = ttk.Entry(engbar, textvariable=self.ik_var)
-        self.ik_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
-        self._bind_context_menu(self.ik_entry)   # 12-04 主人令
-        ttk.Button(engbar, text="…", width=3,
-                   command=lambda: self._browse_engine("ik")).pack(side="left", padx=(0, 6))
+        if not IS_WIN:   # 12-08 主人令：Windows 已精简 ik（Strata 覆盖其场景）；行仅 macOS 显示，变量保留供 _apply_engbar/清理
+            ttk.Label(engbar, text="ik:", width=5, anchor="w").pack(side="left")
+            self.ik_entry = ttk.Entry(engbar, textvariable=self.ik_var)
+            self.ik_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+            self._bind_context_menu(self.ik_entry)   # 12-04 主人令
+            ttk.Button(engbar, text="…", width=3,
+                       command=lambda: self._browse_engine("ik")).pack(side="left", padx=(0, 6))
+        else:
+            self.ik_entry = None
+        # strata 服务目录（Windows，12-08 主人令：同 vanilla 引入路径）：控制目录 → 派生 python/server/profiles
+        if IS_WIN:
+            ttk.Label(engbar, text="strata:", width=8, anchor="w").pack(side="left")
+            self.strata_var = tk.StringVar(value=STRATA_DIR)
+            self.strata_entry = ttk.Entry(engbar, textvariable=self.strata_var)
+            self.strata_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+            self._bind_context_menu(self.strata_entry)
+            ttk.Button(engbar, text="…", width=3,
+                       command=lambda: self._browse_engine("strata")).pack(side="left", padx=(0, 6))
+        else:
+            self.strata_var = tk.StringVar(value="")
+            self.strata_entry = None
         ttk.Button(engbar, text="应用", width=5,
                    command=self._apply_engbar).pack(side="left")
 
@@ -1091,6 +1281,18 @@ class App:
         self._bind_context_menu(self.dir_entry)   # 12-04 主人令
         ttk.Button(dirbar, text="浏览…", width=8,
                    command=self._browse_models_dir).pack(side="left")
+        # Strata 模型库路径（12-08 主人令：模型库也引入路径；选目录即生效并重扫模型树）
+        ttk.Label(dirbar, text="Strata库:", width=8, anchor="w").pack(side="left", padx=(10, 2))
+        self.strata_dir_var = tk.StringVar(value=STRATA_MODELS_DIR)
+        self.strata_dir_entry = ttk.Entry(dirbar, textvariable=self.strata_dir_var)
+        self.strata_dir_entry.pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self._bind_context_menu(self.strata_dir_entry)
+        ttk.Button(dirbar, text="浏览…", width=8,
+                   command=self._browse_strata_models_dir).pack(side="left")
+        # 12-11：dirbar 输入框原来是纯展示（只有「浏览…」写配置；键入文本被忽略 → 重启"回弹"，
+        # 主人反馈"无论如何更换目录都是原来的指向"）：现在两个框键入路径按 Enter 即应用
+        self.dir_entry.bind("<Return>", lambda e: self._apply_dirbar())
+        self.strata_dir_entry.bind("<Return>", lambda e: self._apply_dirbar())
 
         # 主区域：grid 两列，左列固定最小宽度，右列自适应
         mid = ttk.Frame(root)
@@ -1181,11 +1383,11 @@ class App:
         self.f_eng = f_eng
         self._track_row(f_eng, fill="x")
         ttk.Label(f_eng, text="引擎").pack(side="left", padx=(0, 4))
-        # Windows 双引擎基座：ik/vanilla（默认 vanilla=主人现役 Vulkan 生产构建）；
+        # Windows：vanilla / strata 两引擎（12-08 主人令：ik 精简——CPU 10-15 t/s 被 Strata 76+ t/s 完全覆盖）
         # macOS 三引擎：ik（初始默认，纯 CPU 本机最快）/ vanilla / tosh（Metal）
         self.engine_var = tk.StringVar(value="vanilla" if IS_WIN else "ik")
-        self.engine_var.trace_add("write", lambda *_: self._save_state_entry())
-        for v in (("ik", "vanilla") if IS_WIN else ("ik", "vanilla", "tosh")):
+        self.engine_var.trace_add("write", lambda *_: (self._save_state_entry(), self._on_engine_change()))
+        for v in (("vanilla", "strata") if IS_WIN else ("ik", "vanilla", "tosh")):
             ttk.Radiobutton(f_eng, text=v, variable=self.engine_var,
                             value=v, command=self._refresh_recommend).pack(side="left", padx=2)
         self.dm_var = tk.BooleanVar(value=False)
@@ -1212,6 +1414,9 @@ class App:
         for v, t in (("override", "覆盖"), ("clear", "清空")):
             ttk.Radiobutton(f_eng, text=t, variable=self.clear_mode_var,
                             value=v, command=self._refresh_recommend).pack(side="left", padx=2)
+
+        # Strata profile：由预设/模型自动关联填充的隐藏变量（无独立控件；用户可预制 profile json 再存预设）
+        self.strata_profile_var = tk.StringVar(value="")
 
         # ② 3 列参数网格（取值均已从 b12212 两个二进制 --help 实测确认；文字页，图片页换 f_img）
         f_p = ttk.Frame(right)
@@ -1246,13 +1451,13 @@ class App:
                 ("image_min_tokens", "图像最小token",
                   ["default", "256", "512", "1024", "2048"], "1024"),
                 ("image_max_tokens", "图像最大token",
-                  ["default", "1024", "2048", "4096", "8192", "16384"], "2048"),
+                  ["default", "1024", "2048", "4096", "8192", "16384"], "default"),
                 ("agent", "agent",
                  ["default", "off", "on"], "on"),
             ]),
             ("② 上下文/缓存", [
                 ("ctx", "ctx -c",
-                 ["default", "4096", "8192", "16384", "32768", "65536", "131072"], "65536"),
+                 ["default", "4096", "8192", "16384", "32768", "65536", "131072", "262144", "524288"], "65536"),
                 ("flash_attn", "flash-attn -fa",
                  ["default", "auto", "on", "off"], "on"),
                 ("cache_type_k", "K量化 -ctk",
@@ -1299,6 +1504,10 @@ class App:
                  ["default", "auto", "on", "off"], "off"),
                 ("reasoning_effort", "reasoning-effort",
                  ["default", "minimal", "low", "medium", "high", "max"], "default"),
+                ("inking_budget", "思考预算 inking-budget",
+                 ["default", "0", "512", "1024", "2048", "4096", "8192", "16384"], "default"),
+                ("drafting", "MTP/DFlash2 草稿 drafting",
+                 ["default", "off", "auto", "mtp", "dflash2"], "default"),
                 ("jinja", "jinja",
                  ["default", "off", "on"], "on"),
             ]),
@@ -1536,6 +1745,7 @@ class App:
         self._track_row(f_eng_img, fill="x")
         ttk.Label(f_eng_img, text="引擎").pack(side="left", padx=(0, 4))
         self.img_engvar = tk.StringVar(value="img")
+        self.img_engvar.trace_add("write", lambda *_: self._refresh_recommend())   # 12-11：切引擎单选立即重组命令（预留槽此前纯展示）
         for v, t in (("img", "文生图(sd-cli)"), ("reserve", "预留(第二引擎)")):
             ttk.Radiobutton(f_eng_img, text=t, variable=self.img_engvar, value=v).pack(side="left", padx=2)
 
@@ -1745,6 +1955,18 @@ class App:
         except Exception as e:
             self.q.put(f"[错误] 文生图模型扫描失败: {e}")
             return
+        # 12-11：预留第二引擎 H3-ncnn（122G 模型树，视频+音频）合成条目，供图片页选择
+        if H3_NCNN_EXE_DEFAULT and os.path.isdir(H3_NCNN_MODEL_DIR) and \
+                os.path.isdir(os.path.join(H3_NCNN_MODEL_DIR, "transformer")):
+            models.append({
+                "name": "H3-ncnn 122G（视频+音频·预留第二引擎）",
+                "dir": H3_NCNN_MODEL_DIR,
+                "model": H3_NCNN_MODEL_DIR,
+                "model_variants": [H3_NCNN_MODEL_DIR],
+                "encoder": "", "encoders": [], "vae": "", "vae_cands": [],
+                "loras": "", "edit_capable": False, "prefill": {},
+                "h3_ncnn": True, "h3_tmpdir": H3_NCNN_TMPDIR,
+            })
         self.q.put("__IMG_SCAN_DONE__:" + json.dumps(models, ensure_ascii=False))
 
     def _fill_tree_image(self, models):
@@ -1758,7 +1980,10 @@ class App:
                 gb = os.path.getsize(e["model"]) / 1073741824 if os.path.isfile(e["model"]) else 0
             except OSError:
                 gb = 0
-            iid = self.tree.insert("", "end", values=(e["name"], "-", "文生图", f"{gb:.1f}", "-", e["model"]))
+            # 12-11：H3-ncnn 条目（model=目录非 gguf）：类型列/体积列专用显示
+            kind_disp = "视频+音频" if e.get("h3_ncnn") else "文生图"
+            gb_disp = "122G+" if e.get("h3_ncnn") else f"{gb:.1f}"
+            iid = self.tree.insert("", "end", values=(e["name"], "-", kind_disp, gb_disp, "-", e["model"]))
             self.img_cache[e["model"]] = e
             self._sort_vals[iid] = {"name": e["name"], "b": 0.0, "kind": "文生图",
                                      "gb": float(gb), "layer": 0}
@@ -1905,19 +2130,39 @@ class App:
             self._cmd_available = False
             self._refresh_btns()
             return
-        if not p.get("model") or not p.get("encoder"):
+        m_is_h3 = bool((m or {}).get("h3_ncnn"))
+        if not p.get("model") or (not p.get("encoder") and not m_is_h3):
             self.info.config(text=f"模型或文本编码器路径缺失（{m['name']}）", fg="#c0392b")
             self._cmd_available = False
             self._refresh_btns()
             return
-        img_engine = (self.img_engine_var.get().split("（自动）")[0].split("(自动)")[0].strip()
-                     or IMG_ENGINE_DEFAULT)
+        # 12-11：「预留(第二引擎)」单选真正生效——选中 reserve 时用 reserve_bin 组命令
+        #（此前 img_engvar 只展示不接线，命令永远走主槽 image_bin）
+        if getattr(self, "img_engvar", None) is not None and self.img_engvar.get() == "reserve":
+            img_engine = (self.img_reserve_var.get().split("（自动）")[0].split("(自动)")[0].strip()
+                          or IMG_RESERVE_DEFAULT)
+        else:
+            img_engine = (self.img_engine_var.get().split("（自动）")[0].split("(自动)")[0].strip()
+                         or IMG_ENGINE_DEFAULT)
         outdir = (self.img_out_var.get().strip() if hasattr(self, "img_out_var") else self.img_out_dir) or self.img_out_dir
-        try:
-            offload = os.path.getsize(p["model"]) > 5 * 1073741824
-        except OSError:
-            offload = False
-        cmd, out = build_image_command(m, p, outdir, img_engine, offload=offload)
+        if m_is_h3:
+            # 12-11：H3-ncnn 只能走预留第二引擎：reserve 槽必须指向 h3-ncnn 可执行
+            reserve_on = getattr(self, "img_engvar", None) is not None and self.img_engvar.get() == "reserve"
+            if not reserve_on or not os.path.isfile(img_engine) or not is_h3ncnn_engine(img_engine):
+                self.info.config(text="H3-ncnn（122G）需「预留(第二引擎)」：选上方预留单选，"
+                                      "预留槽填 h3-ncnn-vulkan.exe 点应用（自动探测默认已填）。", fg="#c0392b")
+                self._cmd_available = False
+                self._refresh_btns()
+                return
+            cmd, out, h3env, h3meta = build_h3_command(m, p, outdir, img_engine)
+            self._h3_env_extra = h3env
+        else:
+            self._h3_env_extra = {}
+            try:
+                offload = os.path.getsize(p["model"]) > 5 * 1073741824
+            except OSError:
+                offload = False
+            cmd, out = build_image_command(m, p, outdir, img_engine, offload=offload)
         import shlex
         # shlex.join：含空格的 -p/-n 提示词自动加引号 → _run_image 的 shlex.split 才能还原为单 token
         # （旧 " ".join 不加引号，提示词被按空格拆碎 → sd-cli 只吃到第一个词 = 不理提示词/无法生成）
@@ -1927,13 +2172,22 @@ class App:
         self.cmd.delete("1.0", "end")
         self.cmd.insert("1.0", cmd_str)
         self.cmd.config(state="disabled")
-        w, h = _aspect_wh(p.get("aspect", "16:9"), p.get("res", "768"))
-        sam = p.get("sampler") or "default"
-        note = (f"{m['name']} · {w}×{h} · 步数 {p.get('steps')} · cfg {p.get('cfg')} · 采样器 {sam}"
-                f"\n编码器 {os.path.basename(p.get('encoder') or '')} · VAE {os.path.basename(p.get('vae') or '')}"
-                f"\n输出 → {outdir}")
-        if offload:
-            note += "\n（权重 >5GB 已自动加 --offload-to-cpu）"
+        if m_is_h3:
+            # 12-11：H3-ncnn note（视频+音频）
+            note = (f"{m['name']} · H3-ncnn 预留第二引擎 · {h3meta['task'].upper()} · 画布 {h3meta['canvas']} · 56帧@24fps"
+                    f" · {'50步标准(-l 50，本机 host-visible 尝试档)' if h3meta['l50'] else '4步极速(-l 5，pi-H3 bank)'}"
+                    f" · 种子 {h3meta['seed']}"
+                    f"\n预算 VRAM {h3meta['vram']} / RAM {h3meta['ram']} MiB（12-11 主人令）· H3_WEIGHT_TMPDIR={h3meta['tmpdir']}"
+                    + ("\n参考首帧 " + os.path.basename(p.get("ref") or "") if h3meta["task"] == "fl2va" else "")
+                    + f"\n输出 → {outdir}（.webm 视频+音频）")
+        else:
+            w, h = _aspect_wh(p.get("aspect", "16:9"), p.get("res", "768"))
+            sam = p.get("sampler") or "default"
+            note = (f"{m['name']} · {w}×{h} · 步数 {p.get('steps')} · cfg {p.get('cfg')} · 采样器 {sam}"
+                    f"\n编码器 {os.path.basename(p.get('encoder') or '')} · VAE {os.path.basename(p.get('vae') or '')}"
+                    f"\n输出 → {outdir}")
+            if offload:
+                note += "\n（权重 >5GB 已自动加 --offload-to-cpu）"
         if sel:
             note += ("\n已挂 LoRA：" + "，".join(f"{n} {wt[n]:.2f}" for n in sel)
                      + "；Turbo/低步数建议 cfg≤1.5 防烧色")
@@ -1960,6 +2214,7 @@ class App:
             if IS_WIN:
                 _env = dict(os.environ)
                 _env["PYTHONIOENCODING"] = "utf-8"
+                _env.update(getattr(self, "_h3_env_extra", {}) or {})   # 12-11：H3-ncnn 分页 tmpdir
                 self.proc = subprocess.Popen(
                     cmd_list, cwd=bin_dir,
                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1991,6 +2246,8 @@ class App:
         # 旧正则只匹配 it/s，采样主循环多为 s/it 形式 → 事件几乎不发，进度条卡住）
         sd_re = re.compile(r'\|\s*(\d+)\s*/\s*(\d+)\s*-\s*[\d.]+\s*(GB/s|s/it|it/s)')
         step_re2 = re.compile(r'\bstep\s*(\d+)\s*/\s*(\d+)', re.I)   # stable-diffusion.cpp "Step X/Y" 变体
+        h3_dit_re = re.compile(r'\bDiT\s+(\d+)/(\d+)')             # 12-11 H3-ncnn 采样行 "DiT 3/4 50.18 s"
+        h3_load_n = 0                                              # H3 加载相位计数（loading 行 ×3）
         for line in iter(p.stdout.readline, ""):
             self.q.put("OUT:" + line)
             ms = sd_re.search(line)
@@ -2001,6 +2258,23 @@ class App:
             m2 = step_re2.search(line)
             if m2:
                 self.q.put(f"__IMG_PROGRESS__:{m2.group(1)}:{m2.group(2)}")
+            # 12-11：H3-ncnn 预留第二引擎进度（加载相位 L:n:3 → DiT 采样 → VAE/编码收满）
+            m3 = h3_dit_re.search(line)
+            if m3:
+                self.q.put(f"__IMG_PROGRESS__:{m3.group(1)}:{m3.group(2)}")
+                continue
+            if line.startswith("VAE and media output"):
+                self.q.put("__IMG_PROGRESS__:1:1")
+                continue
+            if line.startswith("conditioning "):
+                self.q.put("__IMG_PROGRESS__:L:2:3")
+                continue
+            if line.startswith("DiT load "):
+                self.q.put("__IMG_PROGRESS__:L:3:3")
+                continue
+            if line.startswith("loading "):
+                h3_load_n += 1
+                self.q.put(f"__IMG_PROGRESS__:L:{min(h3_load_n, 3)}:3")
         rc = p.wait()
         newest = self._find_newest(getattr(self, "_out_dir", self.img_out_dir))
         self.q.put(f"__IMG_DONE__:{rc}:{newest or ''}")
@@ -2008,7 +2282,7 @@ class App:
     def _find_newest(self, outdir):
         import glob
         best, bt = None, 0.0
-        for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp"):
+        for ext in ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.webm", "*.mkv"):
             for f in glob.glob(os.path.join(outdir, ext)):
                 try:
                     m = os.path.getmtime(f)
@@ -2229,10 +2503,11 @@ class App:
         if IS_WIN:
             gpus = ", ".join(f"{g['name']} {g.get('vram_gb', 0):.0f}G"
                              for g in hw.gpus if not g.get("integrated")) or "无独显（纯 CPU）"
+            s_ok = os.path.exists(recommend.STRATA_BIN) and os.path.exists(recommend.STRATA_SERVER)
             self.hw_lbl.config(
                 text=f"CPU {hw.physical_cores}C/{hw.logical_cores}T · RAM {hw.ram_gb:.0f}GiB · "
                      f"GPU {gpus}   |   "
-                     f"引擎 vanilla={'✓' if v_ok else '✗缺失'}  ik={'✓' if ik_ok else '✗缺失'}")
+                     f"引擎 vanilla={'✓' if v_ok else '✗缺失'}  strata={'✓' if s_ok else '✗缺失'}")
         else:
             self.hw_lbl.config(
                 text=f"{hw.cpu_brand} · {hw.ram_gb:.0f} GiB · "
@@ -2455,6 +2730,93 @@ class App:
                     widget["values"] = ["default", "off"] + LORA_DISPLAY[1:]
             self._scan_async()
 
+    def _browse_strata_models_dir(self):
+        """Strata 模型库目录：选目录即写配置 + 更新全局 + 重扫模型树（[Strata] 主模型条目随之刷新）。"""
+        import tkinter.filedialog as fd
+        global STRATA_MODELS_DIR
+        d = fd.askdirectory(initialdir=STRATA_MODELS_DIR, title="选择 Strata 模型库目录")
+        if not d:
+            return
+        STRATA_MODELS_DIR = d
+        self.strata_dir_var.set(d)
+        _save_config(_load_config() | {"strata_models_dir": d})
+        self._log(f"Strata 模型库已切换 → {d}")
+        self._scan_async()
+
+    def _apply_dirbar(self):
+        """12-11：dirbar 两输入框键入的路径按 Enter 应用（原只「浏览…」写配置，键入文本不生效）。
+        目录存在才写配置+重建候选+重扫；不存在仅告警不动配置。"""
+        global STRATA_MODELS_DIR
+        m_dir = self.dir_var.get().strip()
+        s_dir = self.strata_dir_var.get().strip()
+        if m_dir and not os.path.isdir(m_dir):
+            self._log(f"[警告] 模型库目录不存在，未应用: {m_dir}")
+            m_dir = ""
+        if s_dir and not os.path.isdir(s_dir):
+            self._log(f"[警告] Strata 库目录不存在，未应用: {s_dir}")
+            s_dir = ""
+        m_changed = bool(m_dir) and m_dir != self.models_dir
+        s_changed = bool(s_dir) and s_dir != STRATA_MODELS_DIR
+        if not (m_changed or s_changed):
+            self._log("dirbar：无变化（已是当前目录）")
+            return
+        if m_changed:
+            self.models_dir = m_dir
+            if self.page == "image":
+                self._image_models_dir = m_dir
+            else:
+                self._text_models_dir = m_dir
+        if s_changed:
+            STRATA_MODELS_DIR = s_dir
+        _save_config(_load_config() | {"models_dir": self.models_dir,
+                                       "strata_models_dir": STRATA_MODELS_DIR})
+        self._log(f"模型库 → {self.models_dir} | Strata库 → {STRATA_MODELS_DIR}")
+        # 候选（MTP/mmproj/LoRA）跟随新模型库重建
+        global MTP_CANDS, MTP_DISPLAY, MTP_MAP, MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP, LORA_CANDS, LORA_DISPLAY, LORA_MAP
+        d = self.models_dir
+        MTP_CANDS, MTP_DISPLAY, MTP_MAP = _build_mtp_cands(d)
+        MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP = _build_mmproj_cands(d)
+        LORA_CANDS, LORA_DISPLAY, LORA_MAP = _build_lora_cands(d)
+        for key, widget in self.widgets.items():
+            if key == "spec_draft_model":
+                widget["values"] = ["default", "off"] + MTP_DISPLAY[1:]
+            elif key == "mmproj":
+                widget["values"] = ["default"] + MMPROJ_DISPLAY[1:]
+            elif key == "lora":
+                widget["values"] = ["default", "off"] + LORA_DISPLAY[1:]
+        if self.page == "image":
+            self._scan_image()
+        else:
+            self._scan_async()
+
+    def _refresh_model_dir_cands(self, model_dir: str):
+        """按「所选模型所在目录」重建 MTP/mmproj/LoRA 候选并刷新下拉值。
+        Strata 模型的 mmproj（视觉塔）/MTP 在自己 family 目录里（如 D:\\Strata-models\\GSQ...\\mmproj-BF16.gguf），
+        不在 vanilla 模型库 → 启动时从 MODELS_DIR 建的候选对 strata 是空的。选中模型时按它的目录刷新，
+        视觉塔/MTP 才在下拉里可选。旧值若不在新候选里则复位 default。"""
+        global MTP_CANDS, MTP_DISPLAY, MTP_MAP, MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP, LORA_CANDS, LORA_DISPLAY, LORA_MAP
+        if not model_dir or not os.path.isdir(model_dir):
+            return
+        MTP_CANDS, MTP_DISPLAY, MTP_MAP = _build_mtp_cands(model_dir)
+        MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP = _build_mmproj_cands(model_dir)
+        LORA_CANDS, LORA_DISPLAY, LORA_MAP = _build_lora_cands(model_dir)
+        for key, widget in self.widgets.items():
+            if key == "spec_draft_model":
+                vals = ["default", "off"] + MTP_DISPLAY[1:]
+            elif key == "mmproj":
+                vals = ["default", "off"] + MMPROJ_DISPLAY[1:]
+            elif key == "lora":
+                vals = ["default", "off"] + LORA_DISPLAY[1:]
+            else:
+                continue
+            try:
+                widget["values"] = vals
+                cur = widget["textvariable"].get()
+                if cur not in vals:
+                    widget["textvariable"].set(vals[0])
+            except (tk.TclError, Exception):
+                pass
+
     def _refresh_engbar(self):
         """把配置里的引擎路径回显到 engbar，并保证 Entry 显示「实际生效的路径」。
         规则：配置 vanilla_bin 为空 → 显示自动探测结果（which llama-server → 本地兜底），
@@ -2478,20 +2840,50 @@ class App:
             self.ik_var.set(i_cfg)
         else:
             self.ik_var.set(IK_BIN_DEFAULT + "  (默认路径: 配置为空)")
-        global VANILLA_ABS, TOSH_ABS, IK_ABS
+        s_cfg = cfg.get("strata_dir", "").strip()
+        global VANILLA_ABS, TOSH_ABS, IK_ABS, STRATA_DIR, STRATA_CONTROL_DIR, STRATA_PY, STRATA_SRV
         VANILLA_ABS = v_cfg or os.path.abspath(shutil.which("llama-server") or VANILLA_BIN_FALLBACK)
         TOSH_ABS = t_cfg or TOSH_BIN_DEFAULT
         IK_ABS = i_cfg or IK_BIN_DEFAULT
-        # 同步 recommend 模块里 import 时冻结的 VANILLA_BIN/TOSH_BIN/IK_BIN（binary_for 读模块全局）
-        # → App 内升级/改引擎路径后，不必重启 app，pick_engine 即用新路径
+        # strata 服务目录：配置优先；空 → 默认 D:\strata\control（输入框同步回显派生路径供主人可见）
+        STRATA_DIR = s_cfg or r"D:\strata\control"
+        STRATA_CONTROL_DIR = STRATA_DIR
+        STRATA_PY = os.path.join(STRATA_DIR, "python", "python.exe")
+        STRATA_SRV = os.path.join(STRATA_DIR, "serve", "server.py")
+        if getattr(self, "strata_entry", None):
+            self.strata_var.set(STRATA_DIR + ("" if s_cfg else "  (默认路径: 配置为空)"))
+        # 同步 recommend 模块里 import 时冻结的引擎常量 → App 内改路径后 pick_engine/build_command 即用新值
         import recommend as _rec
         _rec.VANILLA_BIN = VANILLA_ABS
         _rec.TOSH_BIN = TOSH_ABS
         _rec.IK_BIN = IK_ABS
+        _rec.STRATA_BIN = STRATA_PY
+        _rec.STRATA_SERVER = STRATA_SRV
+        _rec.STRATA_CONTROL_DIR = STRATA_DIR
 
     def _browse_engine(self, which: str):
         import tkinter.filedialog as fd
-        global VANILLA_ABS, TOSH_ABS, IK_ABS
+        global VANILLA_ABS, TOSH_ABS, IK_ABS, STRATA_DIR, STRATA_CONTROL_DIR, STRATA_PY, STRATA_SRV
+        # strata：选目录（服务/控制目录），不是可执行文件
+        if which == "strata":
+            d = fd.askdirectory(initialdir=STRATA_DIR, title="选择 Strata 服务目录（含 python/python.exe 与 serve/server.py）")
+            if not d:
+                return
+            STRATA_DIR = d
+            STRATA_CONTROL_DIR = d
+            STRATA_PY = os.path.join(d, "python", "python.exe")
+            STRATA_SRV = os.path.join(d, "serve", "server.py")
+            self.strata_var.set(d)
+            cfg = _load_config()
+            cfg["strata_dir"] = d
+            _save_config(cfg)
+            import recommend as _rec
+            _rec.STRATA_BIN = STRATA_PY
+            _rec.STRATA_SERVER = STRATA_SRV
+            _rec.STRATA_CONTROL_DIR = STRATA_DIR
+            self._refresh_hw_bar()
+            self._log(f"Strata 服务目录已更新 → {d}")
+            return
         _v = {"vanilla": self.vanilla_var, "tosh": self.tosh_var, "ik": self.ik_var}.get(which)
         if _v is None:
             return
@@ -2513,9 +2905,9 @@ class App:
         self._log(f"引擎路径已更新: {which} → {p}")
 
     def _apply_engbar(self):
-        """engbar「应用」按钮：把三个输入框（vanilla/tosh/ik）的文本写进配置并立即生效。
-        留空 = 恢复自动探测/默认。输入带「(自动探测)」后缀的自动回显文本时自动剥离。"""
-        global VANILLA_ABS, TOSH_ABS, IK_ABS
+        """engbar「应用」按钮：把输入框（vanilla/tosh/ik/strata）的文本写进配置并立即生效。
+        留空 = 恢复自动探测/默认。输入带「(自动探测)」/「(默认路径)」后缀的自动回显文本时自动剥离。"""
+        global VANILLA_ABS, TOSH_ABS, IK_ABS, STRATA_DIR, STRATA_CONTROL_DIR, STRATA_PY, STRATA_SRV
         import shutil
         cfg = _load_config()
         # vanilla：留空 = 自动探测（which llama-server → 本地 bin 兜底）
@@ -2546,6 +2938,23 @@ class App:
             cfg["ik_bin"] = i_in; IK_ABS = i_in
         else:
             cfg.pop("ik_bin", None); IK_ABS = IK_BIN_DEFAULT
+        # strata 服务目录（仅 Windows 显示此行）：留空 = 默认 D:\strata\control
+        if getattr(self, "strata_entry", None) is not None:
+            s_in = re.sub(r"\s*\(默认路径: 配置为空\)$", "", self.strata_var.get().strip()).strip()
+            if s_in:
+                s_in = os.path.abspath(s_in)
+                if not os.path.isdir(s_in):
+                    self._log(f"[警告] Strata 服务目录不存在: {s_in}")
+                cfg["strata_dir"] = s_in; STRATA_DIR = s_in
+            else:
+                cfg.pop("strata_dir", None); STRATA_DIR = r"D:\strata\control"
+            STRATA_CONTROL_DIR = STRATA_DIR
+            STRATA_PY = os.path.join(STRATA_DIR, "python", "python.exe")
+            STRATA_SRV = os.path.join(STRATA_DIR, "serve", "server.py")
+            import recommend as _rec
+            _rec.STRATA_BIN = STRATA_PY
+            _rec.STRATA_SERVER = STRATA_SRV
+            _rec.STRATA_CONTROL_DIR = STRATA_DIR
         _save_config(cfg)
         self._refresh_hw_bar()
         self._log("引擎路径已应用" + ("（空 = 自动探测/默认）" if not (v_in or t_in or i_in) else ""))
@@ -2749,8 +3158,16 @@ class App:
             return
         for st in models:
             self.st_cache[st["path"]] = st
+        # 追加 Strata 模型库（D:\Strata-data\models）
+        try:
+            strata_models = scan_strata_models()
+            for st in strata_models:
+                self.st_cache[st["path"]] = st
+            models = models + strata_models
+        except Exception:
+            pass   # Strata 扫描失败不阻塞主模型库
         # 传完整 st 字典（含 layers/active_b），_fill_tree 各列取数不再缺键
-        self.q.put("__SCAN_DONE__" + json.dumps(models))
+        self.q.put("__SCAN_DONE__" + json.dumps(models, ensure_ascii=False))
 
     def _on_select(self):
         sel = self.tree.selection()
@@ -2761,6 +3178,9 @@ class App:
             self._img_model = self.img_cache.get(pid)
             self.selected = None
             self._img_prefill_from_model(self._img_model)
+            # 12-11：选中 H3-ncnn 条目 → 自动切「预留(第二引擎)」单选（trace 触发命令重组）
+            if (self._img_model or {}).get("h3_ncnn"):
+                self.img_engvar.set("reserve")
             self._refresh_recommend()
             return
         st = self.st_cache.get(pid)
@@ -2768,12 +3188,19 @@ class App:
             return
         self.selected = st
         key = st.get("path")
+        # 按所选模型目录刷新 mmproj（视觉塔）/MTP/LoRA 候选（strata 模型在自己的 family 目录）
+        self._refresh_model_dir_cands(os.path.dirname(key) if key else "")
         saved = (self._load_state().get(key) or {}).get("params") or {}
+        # Strata 模型 → 自动选 Strata 引擎 + 关联 profile（无用户覆盖时）
+        if st.get("strata") and st.get("strata_profile") and not saved:
+            self.engine_var.set("strata")
+            self._on_engine_change()
+            self.strata_profile_var.set(st["strata_profile"])
         if saved:
             # 该模型有用户上次保存的面板值 → 恢复
             self._restore_model_state()
         else:
-            # 无历史 → 推荐引擎按本模型算出“尽量装显存/最大 ctx”的预填值写入面板
+            # 无历史 → 推荐引擎按本模型算出"尽量装显存/最大 ctx"的预填值写入面板
             self._apply_prefill()
         self._refresh_recommend()
 
@@ -2798,6 +3225,9 @@ class App:
             b = st.get("total_b", 0)
             layers = st.get("layers", 0)
             fname = os.path.basename(st.get("path", "") or st.get("name", "?")).removesuffix(".gguf")
+            # Strata 模型标记
+            if st.get("strata"):
+                fname = f"[Strata] {fname}"
             iid = self.tree.insert("", "end",
                                     values=(fname,
                                             f"{b:.0f}" if b else "-",
@@ -2809,7 +3239,8 @@ class App:
                                      "b": float(b or 0),
                                      "kind": kind,
                                      "gb": float(st.get("file_gb", 0) or 0),
-                                     "layer": int(layers or 0)}
+                                     "layer": int(layers or 0),
+                                     "strata": st.get("strata", False)}
         # 沿用上一次排序状态
         if self._sort_col:
             self._sort_tree()
@@ -2895,7 +3326,36 @@ class App:
         if lm in LORA_MAP:
             p["lora"] = LORA_MAP[lm]
         p["dynamic_moe"] = "on" if self.dm_var.get() else "off"
+        # Strata profile：仅 Strata 引擎生效（存 basename，给 build_command 用）
+        if self.engine_var.get() == "strata":
+            p["strata_profile"] = self.strata_profile_var.get()
+            p["_engine"] = "strata"
+            p["strata_server"] = STRATA_SRV          # engbar 可改的当前生效值
+            p["strata_profile_dir"] = STRATA_DIR
         return p
+
+    def _on_ovr_edit(self, _e=None):
+        self._refresh_recommend()
+        self._save_state_entry()
+
+    def _on_engine_change(self):
+        """引擎切换：Strata 灰掉 llama.cpp 专用参数（12-08 主人令放开的 ctk/ctv/mm/mmproj-device/agent 不灰）；
+        其余引擎全部恢复可编辑。Strata 无独立 profile 控件：profile 由模型自动关联 / 预设加载填充隐藏变量。"""
+        is_strata = self.engine_var.get() == "strata"
+        if is_strata and not self.strata_profile_var.get():
+            # 自动填当前模型关联的日常档 profile（scan_strata_models 已写入 st["strata_profile"]，mtime 最新）
+            linked = self.selected.get("strata_profile") if self.selected else ""
+            if linked:
+                self.strata_profile_var.set(linked)
+        # 灰掉/恢复 llama.cpp 专用参数控件
+        for key in LLAMA_CPP_ONLY_KEYS:
+            w = self.widgets.get(key)
+            if w:
+                try:
+                    w.config(state="disabled" if is_strata else "readonly")
+                except tk.TclError:
+                    pass
+        self._refresh_recommend()
 
     def _on_ovr_edit(self, _e=None):
         self._refresh_recommend()
@@ -2921,11 +3381,15 @@ class App:
         params_to_save = {k: v.get() for k, v in self.pv.items()}
         data = self._load_state()
         # 自定义覆盖（ovr）是会话级工作区，不持久化（切模型/重开自动清空，防旧参数误伤新模型）
-        data[key] = {"params": params_to_save,
+        save_data = {"params": params_to_save,
                      "engine": self.engine_var.get(),
                      "port": self.port_var.get(),
                      "host": self.host_var.get(),
                      "clear_mode": self.clear_mode_var.get() if hasattr(self, "clear_mode_var") else "override"}
+        # Strata profile 单独存
+        if self.engine_var.get() == "strata":
+            save_data["strata_profile"] = self.strata_profile_var.get()
+        data[key] = save_data
         try:
             tmp = STATE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
@@ -2981,10 +3445,13 @@ class App:
             self.ovr.config(state="normal")
             self.ovr.delete("1.0", "end")
             eng = entry.get("engine")
-            if eng in ("ik", "vanilla", "tosh", "auto"):
-                if IS_WIN and eng in ("tosh", "auto"):
-                    eng = "vanilla"      # tosh 仅 macOS；旧 mac 状态在 Windows 上映射 vanilla
+            if eng in ("ik", "vanilla", "tosh", "auto", "strata"):
+                if IS_WIN and eng in ("tosh", "auto", "ik"):
+                    eng = "vanilla"      # tosh 仅 macOS；12-08 Windows 精简 ik → 旧状态映射 vanilla
                 self.engine_var.set(eng)
+            # 恢复 Strata profile（存的是 basename，直接回显到隐藏变量）
+            if "strata_profile" in entry:
+                self.strata_profile_var.set(entry["strata_profile"])
             if "dynamic_moe" in saved:
                 self.dm_var.set(saved["dynamic_moe"] == "on")
             # 端口/Host/覆盖模式 持久化恢复
@@ -3011,6 +3478,13 @@ class App:
             pre = recommend.prefill(st, self.hw)
         except Exception:
             return
+        # Strata 模型：用 profile json 的引擎 args 覆盖可映射键（ctx/ctk/ctv/spec/ubatch），
+        # 作为参数区预填起点；用户在参数区改后按「生成指令」出 JSON。
+        if st.get("strata") or self.engine_var.get() == "strata":
+            prof = recommend.resolve_strata_profile(st, self.strata_profile_var.get() or None,
+                                                    profile_dir=STRATA_DIR)
+            if prof:
+                pre = {**pre, **recommend.strata_panel_prefill(prof)}
         self._restoring = True
         try:
             # 1) 记下用户显式值（③ 区不碰；①② 区非默认 = 用户改过 → 不复位、不覆盖）
@@ -3238,6 +3712,13 @@ class App:
         # 命令已生成：点亮 ⚡生成指令 / 复制 两钮
         self._cmd_available = bool(cmd_str.strip())
         self._refresh_btns()
+        # Strata：生成结果回显（实际执行的 json + 相对基座 diff）——主人改了参数看得见"确实写进 json"
+        if engine == "strata":
+            gpath, gchanged, gdiff = recommend.LAST_STRATA_GEN
+            if gchanged:
+                self._log(f"strata: 已写自定义配置 → {os.path.basename(gpath)}（相对基座: {' '.join(gdiff)}）")
+            else:
+                self._log(f"strata: 当前参数与基座一致 → 直接跑基座 {os.path.basename(gpath or '(未解析到)')}；面板中无映射旗标的项不影响该引擎")
 
     def _gen_cmd(self):
         """手动触发命令生成（刷新命令框）。若未选模型自动选第一个。"""
@@ -3294,6 +3775,8 @@ class App:
             "params": {k: v.get() for k, v in self.pv.items()},
             "override": self.ovr.get("1.0", "end").strip(),
             "engine": self.engine_var.get(),
+            # Strata profile：仅 Strata 引擎存（引用用户预制的 profile json basename）
+            "strata_profile": self.strata_profile_var.get() if self.engine_var.get() == "strata" else "",
             "port": self.port_var.get(),
             "host": self.host_var.get(),
             "dynamic_moe": bool(self.dm_var.get()),
@@ -3344,10 +3827,13 @@ class App:
             self.ovr.delete("1.0", "end")
             self.ovr.insert("1.0", state.get("override") or "")
             eng = state.get("engine")
-            if eng in ("ik", "vanilla", "tosh", "auto"):
-                if IS_WIN and eng in ("tosh", "auto"):
-                    eng = "vanilla"
+            if eng in ("ik", "vanilla", "tosh", "auto", "strata"):
+                if IS_WIN and eng in ("tosh", "auto", "ik"):
+                    eng = "vanilla"      # 12-08 Windows 精简 ik → 旧预设映射 vanilla
                 self.engine_var.set(eng)
+            # Strata profile：预设可引用用户预制的 profile json（basename，解析于 STRATA_CONTROL_DIR）
+            if state.get("strata_profile"):
+                self.strata_profile_var.set(state["strata_profile"])
             if "dynamic_moe" in state:
                 self.dm_var.set(bool(state.get("dynamic_moe")))
             if state.get("port"):
@@ -3513,6 +3999,10 @@ class App:
             messagebox.showinfo("运行中", "已有进程在运行，请先停止。")
             return
         import shlex
+        # 12-08 修复：运行前总是按「当前参数」重新生成命令——主人改完参数直接点运行，
+        # 不再执行上一轮的旧命令/旧 json（strata 会重写带参数哈希的新配置并回显 diff）
+        if self.selected:
+            self._gen_cmd()
         cmd_str = self.cmd.get("1.0", "end").strip()
         if not cmd_str:
             messagebox.showwarning("无命令", "请先生成命令（选择模型）。")
