@@ -207,6 +207,37 @@ def _build_lora_cands(models_dir: str) -> tuple:
 MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP = _build_mmproj_cands(MODELS_DIR)
 LORA_CANDS, LORA_DISPLAY, LORA_MAP = _build_lora_cands(MODELS_DIR)
 
+def _build_ple_cands(vanilla_dir: str, strata_dir: str) -> tuple:
+    """PLE ngram 表候选（12-14 主人令：参数 ① 区 ple 下拉）→ (PLE_CANDS, PLE_DISPLAY, PLE_MAP)。
+    PLE 表 = 模型族第 2 片 GGUF（*-0000N-of-M，N≥2；Qwen4 族 21G ngram 表，引擎 --ple-io direct
+    unbuffered SSD 直读、表永不进 RAM）→ 多模型变体可指向磁盘同一文件共享（20G+ 只存一份）。
+    候选双库扫描：vanilla 库顶层 + Strata 库 <family>/ 子目录（ple/ngram 子串命中 + 非首分片）；
+    显示名截断 42 字符，PLE_MAP 显示名→全路径；default → 空串（不动 profile 的 --ple-gguf 原值）。
+    目录不存在/无候选时返回 ["default"]，不抛异常。"""
+    pats = ("ple", "ngram")
+    cands = []
+    if os.path.isdir(vanilla_dir):
+        for b in sorted(os.listdir(vanilla_dir)):
+            bl = b.lower()
+            if bl.endswith(".gguf") and any(s in bl for s in pats):
+                cands.append(os.path.join(vanilla_dir, b))
+    if os.path.isdir(strata_dir):
+        for fam in sorted(glob.glob(os.path.join(strata_dir, "*"))):
+            if not os.path.isdir(fam):
+                continue
+            for b in sorted(os.listdir(fam)):
+                bl = b.lower()
+                if not bl.endswith(".gguf") or bl.startswith("."):
+                    continue
+                m = re.search(r"-(\d+)-of-\d+\.gguf$", bl)
+                if any(s in bl for s in pats) or (m and int(m.group(1)) >= 2):
+                    cands.append(os.path.join(fam, b))
+    p_map = {os.path.basename(q)[:42]: q for q in cands}
+    p_map["default"] = ""
+    return cands, ["default"] + [os.path.basename(q)[:42] for q in cands], p_map
+
+PLE_CANDS, PLE_DISPLAY, PLE_MAP = _build_ple_cands(MODELS_DIR, STRATA_MODELS_DIR)
+
 def binary_for(engine: str) -> str:
     if engine == "ik":
         return IK_ABS
@@ -1454,6 +1485,7 @@ class App:
                   ["default", "1024", "2048", "4096", "8192", "16384"], "default"),
                 ("agent", "agent",
                  ["default", "off", "on"], "on"),
+                ("ple", "PLE表 --ple-gguf (strata)", PLE_DISPLAY, "default"),
             ]),
             ("② 上下文/缓存", [
                 ("ctx", "ctx -c",
@@ -2715,11 +2747,12 @@ class App:
             self._text_models_dir = d
             _save_config(_load_config() | {"models_dir": d})
             self._log(f"模型库已切换 → {d}")
-            # 刷新 MTP / mmproj 候选
-            global MTP_CANDS, MTP_DISPLAY, MTP_MAP, MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP, LORA_CANDS, LORA_DISPLAY, LORA_MAP
+            # 刷新 MTP / mmproj / LoRA / PLE 候选
+            global MTP_CANDS, MTP_DISPLAY, MTP_MAP, MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP, LORA_CANDS, LORA_DISPLAY, LORA_MAP, PLE_CANDS, PLE_DISPLAY, PLE_MAP
             MTP_CANDS, MTP_DISPLAY, MTP_MAP = _build_mtp_cands(d)
             MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP = _build_mmproj_cands(d)
             LORA_CANDS, LORA_DISPLAY, LORA_MAP = _build_lora_cands(d)
+            PLE_CANDS, PLE_DISPLAY, PLE_MAP = _build_ple_cands(d, STRATA_MODELS_DIR)
             # 更新 Combobox 候选值
             for key, widget in self.widgets.items():
                 if key == "spec_draft_model":
@@ -2728,12 +2761,14 @@ class App:
                     widget["values"] = ["default"] + MMPROJ_DISPLAY[1:]
                 elif key == "lora":
                     widget["values"] = ["default", "off"] + LORA_DISPLAY[1:]
+                elif key == "ple":
+                    widget["values"] = PLE_DISPLAY
             self._scan_async()
 
     def _browse_strata_models_dir(self):
         """Strata 模型库目录：选目录即写配置 + 更新全局 + 重扫模型树（[Strata] 主模型条目随之刷新）。"""
         import tkinter.filedialog as fd
-        global STRATA_MODELS_DIR
+        global STRATA_MODELS_DIR, PLE_CANDS, PLE_DISPLAY, PLE_MAP
         d = fd.askdirectory(initialdir=STRATA_MODELS_DIR, title="选择 Strata 模型库目录")
         if not d:
             return
@@ -2741,6 +2776,11 @@ class App:
         self.strata_dir_var.set(d)
         _save_config(_load_config() | {"strata_models_dir": d})
         self._log(f"Strata 模型库已切换 → {d}")
+        # PLE 候选跟随 Strata 库重建（① 区 ple 下拉）
+        PLE_CANDS, PLE_DISPLAY, PLE_MAP = _build_ple_cands(self.models_dir, STRATA_MODELS_DIR)
+        for key, widget in self.widgets.items():
+            if key == "ple":
+                widget["values"] = PLE_DISPLAY
         self._scan_async()
 
     def _apply_dirbar(self):
@@ -2771,12 +2811,13 @@ class App:
         _save_config(_load_config() | {"models_dir": self.models_dir,
                                        "strata_models_dir": STRATA_MODELS_DIR})
         self._log(f"模型库 → {self.models_dir} | Strata库 → {STRATA_MODELS_DIR}")
-        # 候选（MTP/mmproj/LoRA）跟随新模型库重建
-        global MTP_CANDS, MTP_DISPLAY, MTP_MAP, MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP, LORA_CANDS, LORA_DISPLAY, LORA_MAP
+        # 候选（MTP/mmproj/LoRA/PLE）跟随新模型库重建
+        global MTP_CANDS, MTP_DISPLAY, MTP_MAP, MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP, LORA_CANDS, LORA_DISPLAY, LORA_MAP, PLE_CANDS, PLE_DISPLAY, PLE_MAP
         d = self.models_dir
         MTP_CANDS, MTP_DISPLAY, MTP_MAP = _build_mtp_cands(d)
         MMPROJ_CANDS, MMPROJ_DISPLAY, MMPROJ_MAP = _build_mmproj_cands(d)
         LORA_CANDS, LORA_DISPLAY, LORA_MAP = _build_lora_cands(d)
+        PLE_CANDS, PLE_DISPLAY, PLE_MAP = _build_ple_cands(d, STRATA_MODELS_DIR)
         for key, widget in self.widgets.items():
             if key == "spec_draft_model":
                 widget["values"] = ["default", "off"] + MTP_DISPLAY[1:]
@@ -2784,6 +2825,8 @@ class App:
                 widget["values"] = ["default"] + MMPROJ_DISPLAY[1:]
             elif key == "lora":
                 widget["values"] = ["default", "off"] + LORA_DISPLAY[1:]
+            elif key == "ple":
+                widget["values"] = PLE_DISPLAY
         if self.page == "image":
             self._scan_image()
         else:
@@ -3325,6 +3368,10 @@ class App:
         lm = p.get("lora", "")
         if lm in LORA_MAP:
             p["lora"] = LORA_MAP[lm]
+        # ple: 同 mmproj 逻辑——显示名映射回全路径（用户手输全路径则直接透传）；default→""=不动 strata profile 的 --ple-gguf
+        pl = p.get("ple", "")
+        if pl in PLE_MAP:
+            p["ple"] = PLE_MAP[pl]
         p["dynamic_moe"] = "on" if self.dm_var.get() else "off"
         # Strata profile：仅 Strata 引擎生效（存 basename，给 build_command 用）
         if self.engine_var.get() == "strata":

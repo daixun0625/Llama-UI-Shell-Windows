@@ -1438,6 +1438,25 @@ def generate_strata_config(base_path: str, params: dict, out_dir: str = None) ->
             cfg["drafting"] = dr
             changed = True
             diff.append(f"drafting={dr}")
+    # ple（12-14 主人令：参数 ① 区 PLE 表下拉）→ user_args --ple-gguf：control 的 user_args.merge
+    # 在每次启动时压过生成 args（setup/写档案改不动它）。PLE ngram 表=原始 00002 分片（Qwen4 族 21G），
+    # 引擎 --ple-io direct unbuffered SSD 直读、表永不进 RAM → 多模型变体指向磁盘同一文件即共享。
+    # default/空=保留 profile 原值不动；手输全路径直接透传。
+    ple = p.get("ple", "")
+    if ple and ple != "default":
+        ua = cfg.get("user_args")
+        if not isinstance(ua, list):
+            ua = []
+        i = 0
+        while i < len(ua):
+            if ua[i] == "--ple-gguf":
+                del ua[i:i + 2]
+            else:
+                i += 1
+        ua += ["--ple-gguf", ple]
+        cfg["user_args"] = ua
+        changed = True
+        diff.append(f"ple_gguf={os.path.basename(ple)}")
     if not changed:
         return base_path, False, []
     cfg["args"] = args

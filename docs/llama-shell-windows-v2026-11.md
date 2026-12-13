@@ -179,3 +179,49 @@ venv python src\rebuild_shell.py       # 备份 dist 用户 json → pyinstaller
 1. **MTP auto + MoE 专家在 CPU → off**（插在 headroom 头闸之后）：headroom 宽裕但 `plan.cpu_experts_gb>0` 时，起草链 CPU-bound（实测 n3≈无收益 / n6 -27%）→ auto 降 off；headroom 不足仍优先报头闸原因（顺序敏感，回归 22a 用 headroom 宽裕夹具）。
 2. **显式 MTP + MoE-CPU → 追加告警行**：「专家在 CPU→起草链 CPU-bound，实测 n6 -27%/n3≈无收益（12-04 A/B），建议 off 或 n-max 3」（回归 22b）。
 3. **moe-cache-mib 提示带命中率**：`命中率 ~N%` + 「12-04 实测 35B-A3B/256 专家 4/8G 缓存 prefill 降 3-4 倍，低命中率慎用」。顺修：「有余量」门槛 `free ≥ 0.5` → `> 0.05`——moe_split 的 while 循环把 free 压进 [0, step)（step=专家GB/层数），旧门槛几乎永不触发，而「小余量 + 低命中率」恰是最需要警示的场景（回归 22c 夹具 30B/expert24G@16G，free≈0.35）。
+
+## 16. 12-08 Windows 精简 + Strata 引擎接入 + JSON 定制修复
+
+### 16.1 引擎精简（主人令）
+- **Windows 引擎 = {vanilla, strata}**：ik 行/单选在 win32 隐藏（`IS_WIN` 门），macOS 保留 ik 行；引擎单选恰为 `vanilla+strata`（回归断言同步更新）。
+- **D 盘 ik 树全删**：`D:\ik-win` 等 ~6.6G，配置 `ik_bin=""`（src/dist/LOCALAPPDATA 三处）；回归门 ik 槽位兜底改用 vanilla 二进制（门只要求可解析路径）。
+- 历史持久化/预设里 `engine=ik` 在 Windows 恢复时钳回 `vanilla`。
+
+### 16.2 Strata 引擎 + 服务/模型库路径可改（同 vanilla 模式）
+- **engbar 新增 `strata:` 行**（仅 Windows）：`strata_dir`（默认 `D:\strata\control`），派生 `python/python.exe`（引擎 binary）+ `serve/server.py`（服务端）+ profile 预设目录；「…」选目录即写配置 + 同步 `recommend.STRATA_BIN/STRATA_SERVER/STRATA_CONTROL_DIR`（免重启），engbar「应用」同样写入。
+- **dirbar 新增 `Strata库:` 行**：`strata_models_dir`（默认 `D:\Strata-data\models`），浏览即写配置 + 全局 + 重扫模型树（`[Strata]` 主模型条目随之刷新）。
+- **硬件状态行（Windows）**：`引擎 vanilla=✓ strata=✓/缺失`（原 ik 检查位换 strata，= 派生 python+server 双存在）。
+- **build_command strata 分支**：走 GUI 传入的 `strata_server`/`strata_profile_dir`（engbar 当前生效值），`params["_engine"]=="strata"` 显式判定，路径相等判定只留兜底。
+
+### 16.3 JSON 定制真执行修复（主人反馈「我改了 Q8Q8 你依然执行你的旧 json」）
+根因 ×2：① 生成配置固定输出名 `<基座>-shell.json` → 参数变了路径不变，肉眼以为跑旧档；② 运行按钮直接执行命令框里上一轮的文本 → 改参数不重生成就跑旧 json。
+修法（recommend.py + gui.py）：
+1. **唯一文件名**：`<基座>-shell-<args哈希8位>.json`（md5(生效 args)[:8]）——改参数即肉眼可见的新 json；同基座旧生成件自动清删（不留僵尸）。
+2. **_run() 先按当前参数重新生成** 再 spawn：改完参数直接点「运行」也永远最新。
+3. **生成结果日志回显**：`generate_strata_config` 返回三值组 `(path, changed, diff)`，模块级 `LAST_STRATA_GEN` 供 GUI 消费——有改动打「已写自定义配置 → X（相对基座: --kv=int8）」；参数=基座打「与基座一致 → 直接跑基座」并提示无映射旗标的项对该引擎无效。
+
+### 16.4 门禁同步（本机态）
+- 回归 76 项修 3 个 12-08 过期项：vanilla_bin 钉死旧 b 版 → 注入最高现存 b（hermetic）；引擎单选断言 ik/vanilla → vanilla/strata；sd-cli 存在性 → 「存在 或 LocModel 未装」双合法；右键菜单覆盖过滤 None（win 无 ik_entry / mac 无 strata_entry）并纳入新增两个 strata 输入框。
+- `_e2e_text` 改驱动 **vanilla**（ik 已删）：同款 hermetic 注入（`win_vulkan_builds()` 现存最高 b）→ Gemma-4-E4B → 真实 spawn/READY//completion/干净停止。本机实跑 PASS（10s READY，b13072）。
+- `_e2e_img` 需 LocModel sd-cli（`LOCALAPPDATA\LocModel\engines\sd`，12-08 洁癖清理已删）→ **本机客观不可跑**，恢复 LocModel 安装后自动复活。
+
+### 16.5 已知环境事实
+- vanilla 现存 `D:\llama-vulkan-x64-b13072` / `b13075`（用户配置指 b13075）；dev 目录 `src\llama-shell-config.json` 曾钉 b13065（已删）→ dev 直跑 gui 会报 binary 缺失，出货版读 LOCALAPPDATA 不受影响。
+- Strata 实测 76.3 t/s（Qwen4-35B，131k，pleq8/Q8KV）；日常档 profile `strata-qwen4-35b-a3b-custom-unc36.json`。
+
+## 17. 12-13 DFlash2 布线 + 12-14 PLE 表下拉（strata 能力增强）
+
+### 17.1 ③ 区 drafting 控件（12-13，Strata 0.1.79）
+- ③ 区（采样/思考）新增 **「MTP/DFlash2 草稿 drafting」** 下拉：`default/off/auto/mtp/dflash2`（ZONE3_KEYS 13→14 键）。
+- 非 default → `generate_strata_config` 写 control 键 `drafting`；**shell 零感知 `--draft*`/pack 路径**——pack 获取（`strata drafting fetch`，~1.2G 源转 Q4_0 pack）+ 转换 + argv 组装全归 control `strata_control/drafting.py`：
+  - `auto` = 有 dflash2 包优先、MTP 兜底；`dflash2` = `--draft dflash2 --draft-model <pack> --draft-fallback none --spec 6 --draft-conf 0.35`（Qwen4 专用 pack `qwen4-35b-a3b-dflash2.q4_0.pack`，Q4_0≈580MiB）
+  - 起服缺 pack 不自动下载，静默回落 mtp/off，/metrics `drafting_note` 记因；自定义 pack 走 profile `"draft_model":"<path>"`
+- **12-08 主人令仍有效**：rdna2 profile 不主动提议 MTP/DFlash2 A/B，控件仅供主人自选。
+- 回归 +3（76→79）；e2e fixture 抗漂移同批修：`_e2e_text` 匹配串用模型基座名（Gemma4-26B-A4B，不钉量化档/旧 E4B 名）；`_e2e_img` sd 引擎路径改动态 glob（`LocModelData\engines\sd\master-*\sd-cli.exe` 取最新，防 LocModel 轮转弄死门禁）。
+
+### 17.2 ① 区 PLE 表下拉（12-14 主人令）
+- ① 区（CPU/MoE）新增 **「PLE表 --ple-gguf (strata)」** 下拉：候选双库扫描（vanilla 库顶层 + Strata 库 `<family>/`），命中 `*ple*`/`*ngram*` 子串 + 非首分片 `*-0000N-of-M (N≥2)`；显示名截 42 字符；`default`=不动 profile 原值。
+- **复用机制**：strata PLE ngram 表 = 原始 00002 GGUF 分片（Qwen4 族 20.27G）；引擎 `--ple-io direct` unbuffered SSD 直读（表永不进 RAM，row cache ~92MB）→ 多模型变体指向磁盘同一文件即 20G+ 只存一份。主人现状：Q5 与 sc117 共用同一 PLE（手工复制成两份 → 本下拉取代复制）；GSQ 复用未测。
+- 映射：非 default → config `user_args` 追加/替换 `["--ple-gguf", 全路径]`（control `user_args.merge` 每次启动压过生成 args，setup/写档案改不动它）；vanilla 引擎不消费此键（strata 专属）。
+- 目录切换（模型库/Strata库/dirbar 三入口）自动重建 PLE 候选。
+- 回归 +4（92→96 全 PASS）。

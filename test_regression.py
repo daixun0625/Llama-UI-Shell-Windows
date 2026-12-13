@@ -671,6 +671,38 @@ _vdrd, _cdrd, _ddrd = _rec.generate_strata_config(_vbase, {"drafting": "default"
 check("drafting=default → 跟随 profile 原值不改（changed=False 回基座）",
       not _cdrd and _vdrd == _vbase, f"changed={_cdrd} path={_vdrd}")
 
+# 12-14 主人令：参数 ① 区 ple 下拉（strata PLE 表 --ple-gguf → user_args；多模型变体共享 20G+ 0002 分片）
+_pleA = r"D:\Strata-models\sc117-qwen4-35b-a3b\Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-abliterated-00002-of-00002.gguf"
+_vp1, _cp1, _dp1 = _rec.generate_strata_config(_vbase, {"ple": _pleA}, _vdir)
+_vcfg_p1 = _json.load(open(_vp1, encoding="utf-8")) if _os.path.exists(_vp1) else {}
+_uap1 = _vcfg_p1.get("user_args", [])
+check("ple=<00002 分片> → user_args 末两元素 [--ple-gguf, 路径]（control 每次启动 merge 压过生成 args）",
+      _cp1 and _uap1[-2:] == ["--ple-gguf", _pleA] and _uap1.count("--ple-gguf") == 1,
+      f"ua={_uap1} diff={_dp1}")
+_pleB = r"D:\models\Qwen4-35B-A3B-Q5_K_M-ple.gguf"
+_vp2, _cp2, _dp2 = _rec.generate_strata_config(_vp1, {"ple": _pleB}, _vdir)
+_vcfg_p2 = _json.load(open(_vp2, encoding="utf-8")) if _os.path.exists(_vp2) else {}
+_uap2 = _vcfg_p2.get("user_args", [])
+check("ple 改选 → 旧 --ple-gguf 被替换（仅存 1 对）",
+      _cp2 and _uap2.count("--ple-gguf") == 1 and _uap2[-2:] == ["--ple-gguf", _pleB],
+      f"ua={_uap2}")
+_vp3, _cp3, _dp3 = _rec.generate_strata_config(_vbase, {"ple": "default"}, _vdir)
+check("ple=default → 不动 profile 原值（changed=False 回基座，不写 user_args）",
+      not _cp3 and _vp3 == _vbase, f"changed={_cp3} path={_vp3}")
+_pvan = _tfp.mkdtemp(prefix="ple_v_")
+_psx = _os.path.join(_pvan, "Model-Q5-ple.gguf")
+open(_psx, "wb").write(b"\x00" * 16)
+_psdir = _tfp.mkdtemp(prefix="ple_s_")
+_fam = _os.path.join(_psdir, "sc117-qwen4-35b-a3b")
+_os.makedirs(_fam)
+for _fn in ("trunk40-x.gguf", "Model-Q4_K_M-00001-of-00002.gguf", "Model-Q4_K_M-00002-of-00002.gguf"):
+    open(_os.path.join(_fam, _fn), "wb").write(b"\x00" * 16)
+_pc, _pd, _pm = gui._build_ple_cands(_pvan, _psdir)
+check("_build_ple_cands：ple/ngram 子串 + 非首分片命中、trunk/00001 不进候选；display[0]=default",
+      [os.path.basename(c) for c in _pc] == ["Model-Q5-ple.gguf", "Model-Q4_K_M-00002-of-00002.gguf"]
+      and _pd[0] == "default" and _pm["default"] == "" and _pm[_pd[1]] == _psx,
+      f"c={_pc} d={_pd}")
+
 # 12-11 strata 库扫描：仓库原生分片命名（-00001=主，-00002+=PLE 附属）+ ngram 不进库
 _slib = _tfp.mkdtemp(prefix="strata_lib_")
 def _mk(rel):
